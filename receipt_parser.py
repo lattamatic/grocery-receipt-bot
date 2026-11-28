@@ -57,14 +57,16 @@ Rules:
 
 _REREAD = """
 
-A reviewer compared your previous reading of this receipt with the photo and found a problem:
+A reviewer compared your previous reading of this receipt with the photo. The line items did not add up
+to the printed total, and the reviewer suggests where to look:
 {hint}
 
 Your previous reading was:
 {previous}
 
-Read the receipt again from the photo, taking the reviewer's note into account, and return the
-corrected JSON in the same structure. Only change what the photo supports."""
+The reviewer can be wrong. Look again at the parts it points to, and read the receipt again from the
+photo. The photo is the only source of truth: keep a value from your previous reading when the photo
+shows it, even if the note suggests otherwise. Return the JSON in the same structure."""
 
 
 def _prompt(hint: str | None = None, previous: dict | None = None) -> str:
