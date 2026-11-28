@@ -4,6 +4,38 @@
 
 grocery-receipt-bot is a stateless Telegram bot. Each incoming photo triggers a linear pipeline: download → AI parse → spreadsheet append → confirm. There is no database; Google Sheets is the only persistence layer.
 
+## Agent graph (in progress)
+
+The bot is moving to a fixed graph of agents built with LangGraph, one agent per pull request, so that each step replaces the matching part of `bot.py` while the bot keeps working.
+
+| Agent | Job | Status |
+|---|---|---|
+| Concierge | Talks to the user in Telegram: progress, questions, retries | Still `bot.py` |
+| Reader | Reads the photo into structured data with a vision model | **In the graph** (`agents/reader.py`) |
+| Auditor | Checks the reading; can send it back to the Reader once | Still `review.py` called from `bot.py` |
+| Categoriser | Assigns categories, learning from corrections in the sheet | Still part of the Reader's prompt |
+| Bookkeeper | The only agent that writes to the sheet; handles Undo | Still `sheets_writer.py` called from `bot.py` |
+
+All agents share one record, `ReceiptCase` (`agents/state.py`). Each agent reads it and returns only the fields it changes.
+
+### Tracing
+
+With `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` set, each receipt becomes one Langfuse trace:
+
+```
+receipt                      (root span, user_id = chat ID, session_id = Receipt ID)
+└── reader                   (agent)
+    ├── gemini:<model>       (generation: tokens, latency, ERROR if it failed)
+    └── gemini:<next model>  (only when the first one failed)
+```
+
+Scores on the trace:
+- `outcome`: saved, asked, reader_failed, no_items or save_failed.
+- `needed_user`: whether the user had to answer.
+- `user_choice`: fix, save or drop, added when the user taps a button.
+
+These scores, plus latency and tokens, are the measurements behind later decisions such as how many re-reads the Auditor may ask for. Image bytes are masked: a trace records only the image's type and size.
+
 ---
 
 ## Component diagram

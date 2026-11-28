@@ -20,9 +20,12 @@ from telegram.ext import (
 # Must run before the imports below, which read settings from the environment.
 load_dotenv()
 
-from receipt_parser import parse_receipt
+from langfuse import propagate_attributes
+
+from agents.graph import run_case
 from review import check_total, find_duplicate, find_repeated_lines, without_lines
 from sheets_writer import DEFAULT_CURRENCY, append_receipt, read_saved_receipts
+from tracing import langfuse, score
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -167,34 +170,51 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    # Same ID scheme as the rows already in the sheet: <chat id>-<message id>.
+    receipt_id = f"{chat_id}-{update.message.message_id}"
+
+    # One trace per receipt; every agent and model call below is nested inside it.
+    with propagate_attributes(user_id=str(chat_id), session_id=receipt_id, trace_name="receipt"):
+        with langfuse.start_as_current_observation(name="receipt", as_type="chain") as root:
+            outcome = await _process_photo(update, context, receipt_id)
+            root.update(output={"outcome": outcome})
+            trace_id = langfuse.get_current_trace_id()
+    score(trace_id, "outcome", outcome, "CATEGORICAL")
+    score(trace_id, "needed_user", 1 if outcome == "asked" else 0, "BOOLEAN")
+
+
+async def _process_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, receipt_id: str) -> str:
+    """Handle one photo and return the outcome recorded on the trace."""
     msg = await update.message.reply_text("Got it! Analysing your receipt...")
+    chat_id = update.effective_chat.id
 
     # A photo sent "as a file" arrives as a document rather than a photo.
     attachment = update.message.photo[-1] if update.message.photo else update.message.document
-    logger.info("Receipt image received from chat %s", update.effective_chat.id)
+    logger.info("Receipt image received from chat %s", chat_id)
     tg_file = await context.bot.get_file(attachment.file_id)
     buf = io.BytesIO()
     await tg_file.download_to_memory(buf)
 
-    try:
-        mime_type = getattr(attachment, "mime_type", None) or "image/jpeg"
-        receipt = await parse_receipt(buf.getvalue(), mime_type)
-    except Exception:
-        logger.exception("Receipt parsing failed")
+    case = await run_case({
+        "receipt_id": receipt_id,
+        "chat_id": chat_id,
+        "image": buf.getvalue(),
+        "mime_type": getattr(attachment, "mime_type", None) or "image/jpeg",
+    })
+
+    if case.get("error") == "unavailable":
         await msg.edit_text(
             "Sorry, I couldn't analyse that receipt right now. Please try again in a minute."
         )
-        return
-
-    if not receipt or not receipt.get("items"):
+        return "reader_failed"
+    if case.get("error") == "no_items":
         await msg.edit_text(
             "I couldn't find any line items on that receipt. "
             "Try a clearer or better-lit photo."
         )
-        return
-
-    # Same ID scheme as the rows already in the sheet: <chat id>-<message id>.
-    receipt_id = f"{update.effective_chat.id}-{update.message.message_id}"
+        return "no_items"
+    receipt = case["receipt"]
 
     try:
         duplicate = find_duplicate(receipt, await asyncio.to_thread(read_saved_receipts))
@@ -209,8 +229,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         context.bot_data.setdefault("pending", {})[token] = {
             "receipt": receipt,
             "receipt_id": receipt_id,
-            "chat_id": update.effective_chat.id,
+            "chat_id": chat_id,
             "repeated": repeated,
+            "trace_id": langfuse.get_current_trace_id(),
         }
         logger.info(
             "Asking before saving %s (duplicate=%s, mismatch=%s, repeated=%s)",
@@ -221,7 +242,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             parse_mode="HTML",
             reply_markup=_review_buttons(token, duplicate, repeated),
         )
-        return
+        return "asked"
 
     try:
         rows_saved = await _save(receipt, receipt_id)
@@ -230,8 +251,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.edit_text(
             "I read the receipt but couldn't save it to Google Sheets. Nothing was added."
         )
-        return
+        return "save_failed"
     await msg.edit_text(_summary(receipt, rows_saved), parse_mode="HTML")
+    return "saved"
 
 
 async def handle_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -253,6 +275,8 @@ async def handle_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     pending.pop(token)
     await query.answer()
+    # The user's answer is scored on the receipt's original trace.
+    score(entry.get("trace_id"), "user_choice", action, "CATEGORICAL")
 
     if action == "drop":
         logger.info("Receipt %s not saved at the user's request", entry["receipt_id"])
@@ -280,8 +304,12 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+async def _flush_traces(_: Application) -> None:
+    langfuse.flush()
+
+
 def main() -> None:
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_shutdown(_flush_traces).build()
     app.add_handler(MessageHandler(filters.ALL, gate), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
