@@ -10,6 +10,7 @@ from unittest import mock
 
 os.environ.setdefault("GEMINI_API_KEY", "test-key")
 os.environ["GEMINI_MODELS"] = "model-a,model-b"
+os.environ["GROQ_API_KEY"] = "test-groq-key"
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import httpx
@@ -18,19 +19,42 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import receipt_parser
 import tracing
-from agents import graph
+from agents import auditor, graph
 
 RECEIPT = {"store_name": "Lidl", "total": 2.0, "items": [{"name": "Pain", "total": 2.0}]}
 IMAGE = b"\xff\xd8 fake jpeg bytes"
 
 
-def fake_gemini(fail_models=(), body=RECEIPT):
+# The Auchan case: two loyalty-card lines read as purchases, so items exceed the total by 0.40.
+LOYALTY = {"store_name": "Auchan", "total": 8.11, "items": [
+    {"name": "AUC PAIN MIE COMPL..", "total": 1.27}, {"name": "AUC LAIT DEMI-ECRE..", "total": 6.84},
+    {"name": "AUC PAIN MIE COMPLET 550G", "total": 0.06}, {"name": "AUC LAIT DEMI-ECREME BT 6X1L", "total": 0.34}]}
+CORRECTED = {**LOYALTY, "items": LOYALTY["items"][:2]}
+HINT = {"diagnosis": "Lines 3-4 are loyalty-card savings, not purchases.",
+        "hint": "Drop lines 3 and 4: they are in the 'Avec votre carte' section.", "confident": True}
+
+
+def fake_gemini(fail_models=(), body=RECEIPT, reread_body=None, groq=HINT, groq_status=200, calls=None):
+    """Fake Gemini and Groq. reread_body is what Gemini returns when the prompt carries a reviewer note."""
     def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.groq.com":
+            if calls is not None:
+                calls.append("groq")
+            if groq_status != 200:
+                return httpx.Response(groq_status, json={"error": "down"})
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": json.dumps(groq)}}],
+                "usage": {"prompt_tokens": 1300, "completion_tokens": 60},
+            })
         model = request.url.path.rsplit("/", 1)[-1].split(":")[0]
         if model in fail_models:
             return httpx.Response(503, json={"error": "overloaded"})
+        reread = "A reviewer compared" in request.content.decode()
+        if calls is not None:
+            calls.append("reread" if reread else "read")
+        answer = reread_body if (reread and reread_body is not None) else body
         return httpx.Response(200, json={
-            "candidates": [{"content": {"parts": [{"text": json.dumps(body)}]}}],
+            "candidates": [{"content": {"parts": [{"text": json.dumps(answer)}]}}],
             "usageMetadata": {"promptTokenCount": 1200, "candidatesTokenCount": 80},
         })
 
@@ -44,6 +68,11 @@ def fake_gemini(fail_models=(), body=RECEIPT):
 def run(case):
     return asyncio.run(graph.run_case(case))
 
+
+# One test client for the whole module: Langfuse keeps one client per public key.
+EXPORTER = InMemorySpanExporter()
+CLIENT = Langfuse(public_key="pk-test", secret_key="sk-test", base_url="http://localhost:9",
+                  span_exporter=EXPORTER, mask=tracing._mask)
 
 CASE = {"receipt_id": "1-2", "chat_id": 1, "image": IMAGE, "mime_type": "image/jpeg"}
 
@@ -73,11 +102,91 @@ class ReaderInGraph(unittest.TestCase):
         self.assertEqual(case["error"], "no_items")
 
 
+class AuditorLoop(unittest.TestCase):
+    def test_matching_receipt_is_not_sent_to_the_audit_model(self):
+        calls = []
+        with fake_gemini(calls=calls):
+            case = run(dict(CASE))
+        self.assertEqual(calls, ["read"])
+        self.assertEqual(case["audit"]["status"], "ok")
+        self.assertEqual(case["audit"]["rereads"], 0)
+
+    def test_hint_leads_to_a_corrected_reread(self):
+        calls = []
+        with fake_gemini(body=LOYALTY, reread_body=CORRECTED, calls=calls):
+            case = run(dict(CASE))
+        self.assertEqual(calls, ["read", "groq", "reread"])
+        self.assertEqual(case["receipt"], CORRECTED)
+        self.assertEqual(case["audit"]["status"], "ok")
+        self.assertEqual(case["audit"]["rereads"], 1)
+        self.assertIn("loyalty", case["audit"]["diagnosis"])
+
+    def test_only_one_reread_then_the_user_decides(self):
+        calls = []
+        with fake_gemini(body=LOYALTY, calls=calls):  # the re-read makes the same mistake
+            case = run(dict(CASE))
+        self.assertEqual(calls, ["read", "groq", "reread"])
+        self.assertEqual(case["audit"]["status"], "mismatch")
+        # The existing repeated-line fix is still proposed to the user.
+        self.assertEqual(sorted(case["audit"]["repeated"]), [2, 3])
+
+    def test_audit_model_down_skips_the_reread(self):
+        calls = []
+        with fake_gemini(body=LOYALTY, groq_status=503, calls=calls):
+            case = run(dict(CASE))
+        self.assertEqual(calls, ["read", "groq"])
+        self.assertEqual(case["audit"]["status"], "mismatch")
+        self.assertEqual(case["audit"]["rereads"], 0)
+
+    def test_failed_reread_keeps_the_first_reading(self):
+        state = {"n": 0}
+        real = httpx.AsyncClient
+
+        def handle(request):
+            if request.url.host == "api.groq.com":
+                return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(HINT)}}]})
+            state["n"] += 1
+            if state["n"] > 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(LOYALTY)}]}}]})
+
+        with mock.patch.object(receipt_parser.httpx, "AsyncClient",
+                               lambda **kw: real(transport=httpx.MockTransport(handle), **kw)), \
+                mock.patch.object(receipt_parser.asyncio, "sleep", mock.AsyncMock()):
+            case = run(dict(CASE))
+        self.assertEqual(case["receipt"], LOYALTY)
+        self.assertIsNone(case["error"])
+        self.assertEqual(case["audit"]["status"], "mismatch")
+
+    def test_no_groq_key_means_no_audit_model(self):
+        calls = []
+        with fake_gemini(body=LOYALTY, calls=calls), mock.patch.object(auditor, "GROQ_API_KEY", None):
+            case = run(dict(CASE))
+        self.assertEqual(calls, ["read"])
+        self.assertEqual(case["audit"]["status"], "mismatch")
+
+
 class Tracing(unittest.TestCase):
+    def test_reread_loop_shows_as_agents_in_order(self):
+        exporter, client = EXPORTER, CLIENT
+        exporter.clear()
+        with fake_gemini(body=LOYALTY, reread_body=CORRECTED), mock.patch.object(tracing, "langfuse", client):
+            with client.start_as_current_observation(name="receipt"):
+                run(dict(CASE))
+        client.flush()
+        spans = sorted(exporter.get_finished_spans(), key=lambda s: s.start_time)
+        parent = {s.context.span_id: s.name for s in spans}
+        steps = [(s.name, parent.get(s.parent.span_id) if s.parent else None) for s in spans if s.name != "receipt"]
+        self.assertEqual(steps, [
+            ("reader", "receipt"), ("gemini:model-a", "reader"),
+            ("auditor", "receipt"), ("groq:qwen/qwen3.8-27b", "auditor"),
+            ("reader", "receipt"), ("gemini:model-a", "reader"),
+            ("auditor", "receipt"),
+        ])
+
     def test_trace_has_agent_and_model_spans_without_the_image(self):
-        exporter = InMemorySpanExporter()
-        client = Langfuse(public_key="pk-test", secret_key="sk-test", base_url="http://localhost:9",
-                          span_exporter=exporter, mask=tracing._mask)
+        exporter, client = EXPORTER, CLIENT
+        exporter.clear()
         with fake_gemini(fail_models={"model-a"}), \
                 mock.patch.object(tracing, "langfuse", client):
             with client.start_as_current_observation(name="receipt"):
@@ -87,7 +196,7 @@ class Tracing(unittest.TestCase):
         parent = {s.context.span_id: s.name for s in spans}
         tree = {s.name: parent.get(s.parent.span_id) if s.parent else None for s in spans}
         # receipt -> reader agent -> one generation per model attempt
-        self.assertEqual(tree, {"receipt": None, "reader": "receipt",
+        self.assertEqual(tree, {"receipt": None, "reader": "receipt", "auditor": "receipt",
                                 "gemini:model-a": "reader", "gemini:model-b": "reader"})
         # Everything is one trace.
         self.assertEqual(len({s.context.trace_id for s in spans}), 1)

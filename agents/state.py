@@ -17,3 +17,8 @@ class ReceiptCase(TypedDict, total=False):
     receipt: dict | None
     model: str | None
     error: str | None
+
+    # Set by the Auditor.
+    audit: dict  # status ("ok" | "tax_on_top" | "mismatch"), items_sum, diagnosis, repeated
+    hint: str | None  # note for the Reader; when set, the graph sends the receipt back for a re-read
+    rereads: int
