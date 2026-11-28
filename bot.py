@@ -23,7 +23,7 @@ load_dotenv()
 from langfuse import propagate_attributes
 
 from agents.graph import run_case
-from review import check_total, find_duplicate, find_repeated_lines, without_lines
+from review import check_total, find_duplicate, without_lines
 from sheets_writer import DEFAULT_CURRENCY, append_receipt, read_saved_receipts
 from tracing import langfuse, score
 
@@ -216,13 +216,20 @@ async def _process_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, rec
         return "no_items"
     receipt = case["receipt"]
 
+    # The Auditor already checked the total (and may have had the Reader read it again).
+    audit = case.get("audit") or {}
+    status = audit.get("status", "ok")
+    repeated = audit.get("repeated") or []
+    trace_id = langfuse.get_current_trace_id()
+    score(trace_id, "rereads", audit.get("rereads", 0), "NUMERIC", comment=audit.get("diagnosis"))
+    if audit.get("rereads"):
+        score(trace_id, "reread_fixed", 1 if status != "mismatch" else 0, "BOOLEAN")
+
     try:
         duplicate = find_duplicate(receipt, await asyncio.to_thread(read_saved_receipts))
     except Exception:
         logger.exception("Could not read the sheet for the duplicate check")
         duplicate = None
-    status, _ = check_total(receipt)
-    repeated = find_repeated_lines(receipt) if status == "mismatch" else []
 
     if duplicate or status == "mismatch":
         token = secrets.token_hex(4)
@@ -231,7 +238,7 @@ async def _process_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, rec
             "receipt_id": receipt_id,
             "chat_id": chat_id,
             "repeated": repeated,
-            "trace_id": langfuse.get_current_trace_id(),
+            "trace_id": trace_id,
         }
         logger.info(
             "Asking before saving %s (duplicate=%s, mismatch=%s, repeated=%s)",

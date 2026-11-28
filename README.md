@@ -34,7 +34,7 @@ Telegram Bot (Python)
     │
     │  image bytes
     ▼
-Agent graph (LangGraph)  ←── Reader agent today; more agents being added one per PR
+Agent graph (LangGraph)  ←── Reader reads, Auditor checks and can ask for one re-read
     │
     ▼
 Google Gemini Flash  ←── free vision AI
@@ -78,6 +78,7 @@ The bot only **appends** rows — it never deletes or overwrites existing data.
 | Storage | Google Sheets | Free |
 | Hosting | Railway (one worker process) | Existing plan |
 | Agents | LangGraph | Free (open source) |
+| Auditor model | Qwen 3.8 27B on Groq | Free tier |
 | Tracing | Langfuse Cloud | Free tier |
 
 ---
@@ -127,6 +128,9 @@ python bot.py
 | `GEMINI_MODELS` | Optional. Comma-separated Gemini model IDs tried in order (default: `gemini-3.5-flash-lite,gemini-3.5-flash`) |
 | `ALLOWED_CHAT_IDS` | Optional. Comma-separated Telegram chat IDs allowed to use the bot; empty means anyone. `/start` shows your chat ID |
 | `ADMIN_CHAT_ID` | Optional. Chat ID that gets a Telegram alert when a chat outside the allowlist messages the bot |
+| `GROQ_API_KEY` | Optional. Lets the Auditor ask Qwen on Groq why a receipt doesn't add up, and send it back for a re-read |
+| `AUDITOR_MODEL` | Optional. Groq vision model for the Auditor (default `qwen/qwen3.8-27b`) |
+| `AUDITOR_MAX_REREADS` | Optional. Re-reads the Auditor may ask for before the user decides (default `1`) |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | Optional. Turn on Langfuse tracing; one trace per receipt |
 | `LANGFUSE_BASE_URL` | Optional. Langfuse region (default `https://cloud.langfuse.com`) |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | Full JSON from your Google Cloud service account key (see below) |
@@ -161,9 +165,10 @@ grocery-receipt-bot/
 ├── review.py            # Duplicate and total checks run before saving
 ├── tracing.py           # Langfuse setup, agent spans and scores
 ├── agents/
-│   ├── graph.py         # The fixed graph of agents (START -> reader -> END)
+│   ├── graph.py         # The fixed graph: reader -> auditor, with one optional re-read
 │   ├── state.py         # ReceiptCase: the record all agents share
-│   └── reader.py        # Reader agent: photo -> structured receipt
+│   ├── reader.py        # Reader agent: photo -> structured receipt (Gemini)
+│   └── auditor.py       # Auditor agent: checks the total, asks Qwen for a hint, sends back once
 ├── requirements.txt
 ├── Procfile             # Railway process definition
 ├── .env.example         # Template for environment variables

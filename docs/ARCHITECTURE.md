@@ -12,9 +12,17 @@ The bot is moving to a fixed graph of agents built with LangGraph, one agent per
 |---|---|---|
 | Concierge | Talks to the user in Telegram: progress, questions, retries | Still `bot.py` |
 | Reader | Reads the photo into structured data with a vision model | **In the graph** (`agents/reader.py`) |
-| Auditor | Checks the reading; can send it back to the Reader once | Still `review.py` called from `bot.py` |
+| Auditor | Checks the reading; can send it back to the Reader once | **In the graph** (`agents/auditor.py`) |
 | Categoriser | Assigns categories, learning from corrections in the sheet | Still part of the Reader's prompt |
-| Bookkeeper | The only agent that writes to the sheet; handles Undo | Still `sheets_writer.py` called from `bot.py` |
+| Bookkeeper | The only agent that writes to the sheet; handles Undo; checks duplicates | Still `sheets_writer.py` and the duplicate check, called from `bot.py` |
+
+```
+START -> reader -> auditor -> END
+           ^          |
+           +----------+   only when the total doesn't match, at most AUDITOR_MAX_REREADS (1) times
+```
+
+**How the Auditor works.** The check is code: do the items add up to the printed total, allowing for tax added below them? When they don't, the Auditor sends the photo and the Reader's numbered lines to a second model from a different family (Qwen 3.8 27B on Groq). That model returns a diagnosis and a specific note, such as "exclude lines 5 and 6, they are in the loyalty savings section". The Reader then reads the photo again with that note and its previous reading. If the total still doesn't match, or the Auditor's model is unavailable, the receipt goes to the user as before, with lines that repeat another line proposed for removal.
 
 All agents share one record, `ReceiptCase` (`agents/state.py`). Each agent reads it and returns only the fields it changes.
 
@@ -24,15 +32,21 @@ With `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` set, each receipt becomes o
 
 ```
 receipt                      (root span, user_id = chat ID, session_id = Receipt ID)
-└── reader                   (agent)
-    ├── gemini:<model>       (generation: tokens, latency, ERROR if it failed)
-    └── gemini:<next model>  (only when the first one failed)
+├── reader                   (agent)
+│   ├── gemini:<model>       (generation: tokens, latency, ERROR if it failed)
+│   └── gemini:<next model>  (only when the first one failed)
+├── auditor                  (agent)
+│   └── groq:<model>         (only when the total doesn't match)
+├── reader                   (agent, re-read with the Auditor's note)
+└── auditor                  (agent, final check)
 ```
 
 Scores on the trace:
 - `outcome`: saved, asked, reader_failed, no_items or save_failed.
 - `needed_user`: whether the user had to answer.
 - `user_choice`: fix, save or drop, added when the user taps a button.
+- `rereads`: how many times the Auditor sent the receipt back, with its diagnosis as the comment.
+- `reread_fixed`: whether the re-read made the total match (only on receipts that were re-read).
 
 These scores, plus latency and tokens, are the measurements behind later decisions such as how many re-reads the Auditor may ask for. Image bytes are masked: a trace records only the image's type and size.
 

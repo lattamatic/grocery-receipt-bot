@@ -42,7 +42,11 @@ Return a single JSON object in this exact structure:
 
 Rules:
 - Include every purchased line item (skip subtotal/tax/total rows — put those in the top-level fields).
-- Include discount or price-reduction lines as their own items with negative amounts.
+- Include discount or price-reduction lines as their own items with negative amounts, but only when they are
+  subtracted within the list of purchases.
+- Skip anything printed outside the list of purchases: loyalty-card or "cagnotte" sections (savings credited
+  to a card rather than taken off the total), payment lines, VAT breakdowns, change given and coupons for
+  next time.
 - Keep item names as printed on the receipt; do not translate them.
 - "category" must be exactly one of: Groceries, Personal care, Household, Other.
 - If a value is not visible or unclear, use null.
@@ -51,13 +55,31 @@ Rules:
 - If the image is not a receipt, return an empty "items" list."""
 
 
-def _build_payload(image_bytes: bytes, mime_type: str) -> dict:
+_REREAD = """
+
+A reviewer compared your previous reading of this receipt with the photo and found a problem:
+{hint}
+
+Your previous reading was:
+{previous}
+
+Read the receipt again from the photo, taking the reviewer's note into account, and return the
+corrected JSON in the same structure. Only change what the photo supports."""
+
+
+def _prompt(hint: str | None = None, previous: dict | None = None) -> str:
+    if not hint:
+        return _PROMPT
+    return _PROMPT + _REREAD.format(hint=hint, previous=json.dumps(previous, ensure_ascii=False))
+
+
+def _build_payload(image_bytes: bytes, mime_type: str, prompt: str = _PROMPT) -> dict:
     b64 = base64.b64encode(image_bytes).decode()
     return {
         "contents": [
             {
                 "parts": [
-                    {"text": _PROMPT},
+                    {"text": prompt},
                     {"inline_data": {"mime_type": mime_type, "data": b64}},
                 ]
             }
@@ -89,9 +111,18 @@ def _usage(body: dict) -> dict[str, int]:
     return {k: v for k, v in usage.items() if v}
 
 
-async def parse_receipt(image_bytes: bytes, mime_type: str = "image/jpeg") -> tuple[dict, str]:
-    """Return the parsed receipt and the model that read it."""
-    payload = _build_payload(image_bytes, mime_type)
+async def parse_receipt(
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    hint: str | None = None,
+    previous: dict | None = None,
+) -> tuple[dict, str]:
+    """Return the parsed receipt and the model that read it.
+
+    With a hint, this is a re-read: the reviewer's note and the previous reading are added to the prompt.
+    """
+    prompt = _prompt(hint, previous)
+    payload = _build_payload(image_bytes, mime_type, prompt)
     last_error: Exception | None = None
 
     # Key goes in a header so it never appears in logged request URLs.
@@ -103,8 +134,8 @@ async def parse_receipt(image_bytes: bytes, mime_type: str = "image/jpeg") -> tu
                     name=f"gemini:{model}",
                     as_type="generation",
                     model=model,
-                    input={"prompt": _PROMPT, "image": f"<{mime_type}, {len(image_bytes)} bytes>"},
-                    metadata={"round": round_number + 1},
+                    input={"prompt": prompt, "image": f"<{mime_type}, {len(image_bytes)} bytes>"},
+                    metadata={"round": round_number + 1, "reread": bool(hint)},
                 ) as generation:
                     try:
                         response = await client.post(
