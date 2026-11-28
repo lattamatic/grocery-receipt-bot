@@ -59,6 +59,22 @@ def build_rows(receipt: dict, receipt_id: str) -> list[list]:
     ]
 
 
+def read_saved_receipts() -> list[dict]:
+    """One entry per Receipt ID already in the sheet, for duplicate checks."""
+    receipts: dict[str, dict] = {}
+    for row in _get_worksheet().get_all_values()[1:]:
+        row += [""] * (len(HEADERS) - len(row))
+        if not row[0]:
+            continue
+        entry = receipts.setdefault(
+            row[0],
+            {"receipt_id": row[0], "date": row[1], "store": row[2], "total": row[9],
+             "logged_at": row[10], "items": []},
+        )
+        entry["items"].append(row[3])
+    return list(receipts.values())
+
+
 def append_receipt(receipt: dict, receipt_id: str) -> int:
     rows = build_rows(receipt, receipt_id)
     if not rows:

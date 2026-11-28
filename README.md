@@ -15,8 +15,11 @@ Our household tracks grocery spending at item level, and nobody wants to type re
 
 1. Send a photo of a receipt to the bot.
 2. The bot replies "Got it! Analysing your receipt..." and, a few seconds later, a summary of the items saved and the receipt total.
-3. If the items do not add up to the printed total, the reply includes a warning so the rows can be checked.
-4. Any message without a photo gets a nudge to send one.
+3. If something looks wrong, the bot asks before saving anything:
+   - **Possible duplicate:** a receipt with the same date and total is already in the sheet. Buttons: *Save anyway* / *Don't save*.
+   - **Total doesn't match:** the items don't add up to the printed total. If some lines look like repeats of other lines and removing them makes the total match, the bot lists them and offers *Remove N lines and save*. Otherwise it offers *Save* / *Don't save*.
+4. Tax printed below the items is recognised, so it doesn't trigger a warning.
+5. Any message without a photo gets a nudge to send one.
 
 ---
 
@@ -148,6 +151,7 @@ grocery-receipt-bot/
 ├── bot.py               # Telegram bot — handlers and entry point
 ├── receipt_parser.py    # Gemini vision API call and JSON extraction
 ├── sheets_writer.py     # Google Sheets append logic
+├── review.py            # Duplicate and total checks run before saving
 ├── requirements.txt
 ├── Procfile             # Railway process definition
 ├── .env.example         # Template for environment variables
@@ -155,4 +159,6 @@ grocery-receipt-bot/
 └── docs/
     ├── ARCHITECTURE.md  # Detailed technical design
     └── PRODUCT.md       # Product case study
+tests/
+└── test_review.py       # Unit tests for review.py (python -m unittest discover tests)
 ```
