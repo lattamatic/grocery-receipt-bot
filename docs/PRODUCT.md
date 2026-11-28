@@ -59,8 +59,9 @@ A message without a photo gets a short nudge to send one. Each receipt's rows sh
 | Keep the existing sheet schema exactly | Weeks of history stay usable with no migration | The schema inherited some choices I might not make from scratch |
 | Free-tier Gemini instead of a paid vision API | Meets the "no new recurring cost" goal | Capacity is not guaranteed (see below) |
 | Try the lighter model first, fall back to the larger one | In testing the larger free-tier models were frequently overloaded while the lighter one answered in seconds | Possibly lower accuracy on hard receipts; not yet measured |
-| Append-only writes | The bot can never damage existing data, which made it safe to point at the real sheet from day one | Duplicates are possible and must be cleaned by hand |
-| Warn when items do not add up to the receipt total | A cheap, automatic signal of a missed or misread line; it turns silent errors into visible ones | Some false alarms (rounding, deposits, vouchers) |
+| Append-only writes | The bot can never damage existing data, which made it safe to point at the real sheet from day one | Mistakes that get through must be cleaned by hand, so checks happen before saving |
+| Ask before saving when something looks wrong | A possible duplicate or a total that doesn't add up is shown to the user with a proposed fix and one-tap buttons, instead of being saved with a warning | One extra tap on the receipts that need it |
+| Only propose removing lines that repeat another line | A fix the user can trust: the bot never suggests dropping an arbitrary item just to make the numbers match | Some mismatches get no proposed fix, only Save / Don't save |
 | Optional allowlist of chat IDs | The bot writes to a personal sheet; only known chats should be able to | A new user needs a one-time setup step |
 | Long polling rather than webhooks | No public endpoint to secure; simplest thing that runs as a background worker | Only one instance can run at a time |
 
@@ -71,6 +72,7 @@ These are observations from acceptance testing, not a benchmark.
 - **Model availability mattered more than model quality.** On the day of testing, the default larger model returned "high demand" errors and timeouts; a real receipt failed after about 100 seconds. Timing six models side by side showed two lighter models answering in about 2 seconds while three larger ones failed. That one comparison changed the design from "pick the best model" to "use an ordered fallback list".
 - **End to end in seconds.** Once deployed, a real receipt went from photo to saved rows in about 3 seconds.
 - **The first real receipt exposed an accuracy gap.** A butcher's receipt with weighed items produced three lines summing to €26.17 against a printed total of €27.61. The same reading came back on a second attempt, which at first looked like a skipped line. This is what prompted the mismatch warning: I could not make extraction perfect in an afternoon, but I could make the failure visible to the user. The gap turned out to be tax added on top of the item prices, so the rows were right and the first version of the warning was a false alarm; the check now accepts items plus tax as a match.
+- **A data review found what the warning alone did not prevent.** Two weeks in, I checked all 62 saved items by hand. Categories were right on every product. But 8 rows were wrong: one receipt had been sent twice, and a second receipt had two stray lines repeating items already listed, which made its items add up to 0.40 more than its total. The warning had flagged the second case, but the rows were already saved. That changed the design from "save, then warn" to "check, then ask": duplicates and mismatches now stop for a decision, with a proposed fix when one can be found safely.
 - **Hidden migration work.** The old model had been retired, the bot was still registered to the old workflow's webhook, and the existing sheet had a different column layout from the first draft. None of this was visible from the workflow diagram I started from.
 
 ## How I would measure success
@@ -87,7 +89,8 @@ Nothing below is measured yet; these are the metrics I would track and the targe
 
 ## Known limitations
 
-- **No duplicate detection.** Sending the same receipt twice logs it twice.
+- **Duplicate detection relies on the date and total being read correctly.** Two different receipts from the same day with the same total would be flagged; the user can save anyway.
+- **Pending choices live in memory.** If the bot restarts before the user taps a button, the photo has to be sent again.
 - **Accuracy is unverified at scale.** One of the first real receipts had a mismatch; there is no labelled test set yet.
 - **Dependence on a free tier.** Limits and model names change without notice; one model was retired between the n8n version and this one.
 - **Fixed category list.** Four categories, chosen to match existing data.
@@ -95,10 +98,9 @@ Nothing below is measured yet; these are the metrics I would track and the targe
 
 ## What I would do next
 
-1. **Duplicate detection** on store, date and total, with a "log anyway?" reply. Highest value for lowest effort, and it protects data quality.
-2. **A small labelled set of real receipts** to compare models and prompts on accuracy rather than on availability alone.
-3. **Corrections by reply** ("total is 27.61", "remove last receipt") so fixes do not require opening the sheet.
-4. **A monthly summary message**, so the log pays the user back without them opening a spreadsheet.
+1. **A small labelled set of real receipts** to compare models and prompts on accuracy rather than on availability alone.
+2. **Corrections by reply** ("total is 27.61", "remove last receipt") so fixes do not require opening the sheet.
+3. **A monthly summary message**, so the log pays the user back without them opening a spreadsheet.
 
 ## What I took from this
 

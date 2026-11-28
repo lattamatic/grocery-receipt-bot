@@ -3,12 +3,14 @@ import html
 import io
 import logging
 import os
+import secrets
 
 from dotenv import load_dotenv
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -19,7 +21,8 @@ from telegram.ext import (
 load_dotenv()
 
 from receipt_parser import parse_receipt
-from sheets_writer import DEFAULT_CURRENCY, append_receipt
+from review import check_total, find_duplicate, find_repeated_lines, without_lines
+from sheets_writer import DEFAULT_CURRENCY, append_receipt, read_saved_receipts
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -80,19 +83,80 @@ def _money(value, currency: str) -> str:
     return f"{value:.2f} {currency}" if isinstance(value, (int, float)) else ""
 
 
-def check_total(receipt: dict) -> tuple[str, float]:
-    """Compare line items with the printed total: 'ok', 'tax_on_top' or 'mismatch'."""
-    items_sum = sum(
-        i["total"] for i in receipt["items"] if isinstance(i.get("total"), (int, float))
-    )
-    total = receipt["total"]
-    tax = receipt.get("tax")
-    if abs(items_sum - total) <= 0.05:
-        return "ok", items_sum
-    # Some receipts list prices before tax and add the tax at the bottom.
-    if isinstance(tax, (int, float)) and tax > 0 and abs(items_sum + tax - total) <= 0.05:
-        return "tax_on_top", items_sum
-    return "mismatch", items_sum
+def _currency(receipt: dict) -> str:
+    return html.escape(receipt.get("currency") or DEFAULT_CURRENCY)
+
+
+def _summary(receipt: dict, rows_saved: int) -> str:
+    store = html.escape(receipt.get("store_name") or "Unknown Store")
+    date = html.escape(receipt.get("receipt_date") or "unknown date")
+    items = receipt["items"]
+    currency = _currency(receipt)
+
+    lines = [f"✅ Saved {rows_saved} items from <b>{store}</b> ({date})\n"]
+    for item in items[:8]:
+        name = html.escape(str(item.get("name") or "?"))
+        qty = item.get("quantity") or 1
+        lines.append(f"• {name}  ×{qty}  {_money(item.get('total'), currency)}")
+    if len(items) > 8:
+        lines.append(f"<i>...and {len(items) - 8} more items</i>")
+    if isinstance(receipt.get("total"), (int, float)):
+        lines.append(f"\n<b>Receipt total: {_money(receipt['total'], currency)}</b>")
+        status, items_sum = check_total(receipt)
+        if status == "tax_on_top":
+            lines.append(f"<i>Includes {_money(receipt['tax'], currency)} tax on top of the items.</i>")
+        elif status == "mismatch":
+            lines.append(
+                f"⚠️ Items add up to {_money(items_sum, currency)}, which differs from the "
+                "receipt total. Please check the rows in the sheet."
+            )
+    return "\n".join(lines)
+
+
+def _review_text(receipt: dict, duplicate: dict | None, repeated: list[int]) -> str:
+    currency = _currency(receipt)
+    store = html.escape(receipt.get("store_name") or "this store")
+    parts = ["🔎 <b>Please check before I save this receipt</b>\n"]
+
+    if duplicate:
+        logged = html.escape((duplicate.get("logged_at") or "")[:10] or "earlier")
+        parts.append(
+            f"<b>Possible duplicate.</b> A receipt from {html.escape(duplicate.get('store') or store)} "
+            f"dated {html.escape(duplicate.get('date') or '?')} with the same total "
+            f"({html.escape(str(duplicate.get('total')))} {currency}) was already saved on {logged}."
+        )
+
+    status, items_sum = check_total(receipt)
+    if status == "mismatch":
+        parts.append(
+            f"<b>Total doesn't match.</b> The items add up to {_money(items_sum, currency)}, "
+            f"but the receipt says {_money(receipt['total'], currency)}."
+        )
+        if repeated:
+            parts.append("These lines look like repeats of other lines, and removing them makes it match:")
+            for i in repeated:
+                item = receipt["items"][i]
+                parts.append(
+                    f"• {html.escape(str(item.get('name') or '?'))}  {_money(item.get('total'), currency)}"
+                )
+        else:
+            parts.append("A line may be missing or misread; you can fix it in the sheet after saving.")
+    return "\n".join(parts)
+
+
+def _review_buttons(token: str, duplicate: dict | None, repeated: list[int]) -> InlineKeyboardMarkup:
+    rows = []
+    if repeated:
+        rows.append([InlineKeyboardButton(f"Remove {len(repeated)} lines and save", callback_data=f"fix:{token}")])
+        rows.append([InlineKeyboardButton("Save as read", callback_data=f"save:{token}")])
+    else:
+        rows.append([InlineKeyboardButton("Save anyway" if duplicate else "Save", callback_data=f"save:{token}")])
+    rows.append([InlineKeyboardButton("Don't save", callback_data=f"drop:{token}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _save(receipt: dict, receipt_id: str) -> int:
+    return await asyncio.to_thread(append_receipt, receipt, receipt_id)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -129,41 +193,84 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
+    # Same ID scheme as the rows already in the sheet: <chat id>-<message id>.
+    receipt_id = f"{update.effective_chat.id}-{update.message.message_id}"
+
     try:
-        # Same ID scheme as the rows already in the sheet: <chat id>-<message id>.
-        receipt_id = f"{update.effective_chat.id}-{update.message.message_id}"
-        rows_saved = await asyncio.to_thread(append_receipt, receipt, receipt_id)
+        duplicate = find_duplicate(receipt, await asyncio.to_thread(read_saved_receipts))
+    except Exception:
+        logger.exception("Could not read the sheet for the duplicate check")
+        duplicate = None
+    status, _ = check_total(receipt)
+    repeated = find_repeated_lines(receipt) if status == "mismatch" else []
+
+    if duplicate or status == "mismatch":
+        token = secrets.token_hex(4)
+        context.bot_data.setdefault("pending", {})[token] = {
+            "receipt": receipt,
+            "receipt_id": receipt_id,
+            "chat_id": update.effective_chat.id,
+            "repeated": repeated,
+        }
+        logger.info(
+            "Asking before saving %s (duplicate=%s, mismatch=%s, repeated=%s)",
+            receipt_id, bool(duplicate), status == "mismatch", len(repeated),
+        )
+        await msg.edit_text(
+            _review_text(receipt, duplicate, repeated),
+            parse_mode="HTML",
+            reply_markup=_review_buttons(token, duplicate, repeated),
+        )
+        return
+
+    try:
+        rows_saved = await _save(receipt, receipt_id)
     except Exception:
         logger.exception("Sheets write failed")
         await msg.edit_text(
             "I read the receipt but couldn't save it to Google Sheets. Nothing was added."
         )
         return
+    await msg.edit_text(_summary(receipt, rows_saved), parse_mode="HTML")
 
-    store = html.escape(receipt.get("store_name") or "Unknown Store")
-    date = html.escape(receipt.get("receipt_date") or "unknown date")
-    items = receipt["items"]
-    currency = html.escape(receipt.get("currency") or DEFAULT_CURRENCY)
 
-    lines = [f"✅ Saved {rows_saved} items from <b>{store}</b> ({date})\n"]
-    for item in items[:8]:
-        name = html.escape(str(item.get("name") or "?"))
-        qty = item.get("quantity") or 1
-        lines.append(f"• {name}  ×{qty}  {_money(item.get('total'), currency)}")
-    if len(items) > 8:
-        lines.append(f"<i>...and {len(items) - 8} more items</i>")
-    if isinstance(receipt.get("total"), (int, float)):
-        lines.append(f"\n<b>Receipt total: {_money(receipt['total'], currency)}</b>")
-        status, items_sum = check_total(receipt)
-        if status == "tax_on_top":
-            lines.append(f"<i>Includes {_money(receipt['tax'], currency)} tax on top of the items.</i>")
-        elif status == "mismatch":
-            lines.append(
-                f"⚠️ Items add up to {_money(items_sum, currency)}, which differs from the "
-                "receipt total. Please check the rows in the sheet."
-            )
+async def handle_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    if ALLOWED_CHAT_IDS and chat_id not in ALLOWED_CHAT_IDS:
+        await query.answer("This bot is private.")
+        return
 
-    await msg.edit_text("\n".join(lines), parse_mode="HTML")
+    action, _, token = (query.data or "").partition(":")
+    pending = context.bot_data.get("pending", {})
+    entry = pending.get(token)
+    if not entry or entry["chat_id"] != chat_id:
+        await query.answer()
+        await query.edit_message_text(
+            "This choice is no longer open: it was already answered, or the bot restarted. "
+            "Send the photo again if it still needs saving."
+        )
+        return
+    pending.pop(token)
+    await query.answer()
+
+    if action == "drop":
+        logger.info("Receipt %s not saved at the user's request", entry["receipt_id"])
+        await query.edit_message_text("👍 Not saved. Nothing was added to the sheet.")
+        return
+
+    receipt = entry["receipt"]
+    if action == "fix":
+        receipt = without_lines(receipt, entry["repeated"])
+    try:
+        rows_saved = await _save(receipt, entry["receipt_id"])
+    except Exception:
+        logger.exception("Sheets write failed")
+        await query.edit_message_text(
+            "I couldn't save it to Google Sheets. Nothing was added; please send the photo again."
+        )
+        return
+    await query.edit_message_text(_summary(receipt, rows_saved), parse_mode="HTML")
 
 
 async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -179,8 +286,9 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
     app.add_handler(MessageHandler(~filters.COMMAND, handle_other))
+    app.add_handler(CallbackQueryHandler(handle_review, pattern=r"^(fix|save|drop):"))
     logger.info("Bot started, polling for updates...")
-    app.run_polling(allowed_updates=["message"])
+    app.run_polling(allowed_updates=["message", "callback_query"])
 
 
 if __name__ == "__main__":
