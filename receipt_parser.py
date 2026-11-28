@@ -6,6 +6,8 @@ import os
 
 import httpx
 
+import tracing
+
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 # Tried in order; the next model is used when one is overloaded or too slow.
 GEMINI_MODELS = [
@@ -77,7 +79,18 @@ def _extract_json(raw: str) -> dict:
     return json.loads(text.strip())
 
 
-async def parse_receipt(image_bytes: bytes, mime_type: str = "image/jpeg") -> dict:
+def _usage(body: dict) -> dict[str, int]:
+    meta = body.get("usageMetadata") or {}
+    usage = {
+        "input": meta.get("promptTokenCount", 0),
+        "output": meta.get("candidatesTokenCount", 0),
+        "reasoning": meta.get("thoughtsTokenCount", 0),
+    }
+    return {k: v for k, v in usage.items() if v}
+
+
+async def parse_receipt(image_bytes: bytes, mime_type: str = "image/jpeg") -> tuple[dict, str]:
+    """Return the parsed receipt and the model that read it."""
     payload = _build_payload(image_bytes, mime_type)
     last_error: Exception | None = None
 
@@ -85,19 +98,31 @@ async def parse_receipt(image_bytes: bytes, mime_type: str = "image/jpeg") -> di
     async with httpx.AsyncClient(timeout=45, headers={"x-goog-api-key": GEMINI_API_KEY}) as client:
         for round_number in range(2):
             for model in GEMINI_MODELS:
-                try:
-                    response = await client.post(
-                        f"{_BASE_URL}/{model}:generateContent", json=payload
-                    )
-                    response.raise_for_status()
-                    parts = response.json()["candidates"][0]["content"]["parts"]
-                    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-                    receipt = _extract_json(text)
-                    logger.info("Receipt parsed with %s", model)
-                    return receipt
-                except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
-                    logger.warning("%s failed: %r", model, exc)
-                    last_error = exc
+                # One generation per attempt, so failed and slow models show up in the trace.
+                with tracing.langfuse.start_as_current_observation(
+                    name=f"gemini:{model}",
+                    as_type="generation",
+                    model=model,
+                    input={"prompt": _PROMPT, "image": f"<{mime_type}, {len(image_bytes)} bytes>"},
+                    metadata={"round": round_number + 1},
+                ) as generation:
+                    try:
+                        response = await client.post(
+                            f"{_BASE_URL}/{model}:generateContent", json=payload
+                        )
+                        response.raise_for_status()
+                        body = response.json()
+                        generation.update(usage_details=_usage(body))
+                        parts = body["candidates"][0]["content"]["parts"]
+                        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                        receipt = _extract_json(text)
+                        generation.update(output=receipt)
+                        logger.info("Receipt parsed with %s", model)
+                        return receipt, model
+                    except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+                        logger.warning("%s failed: %r", model, exc)
+                        generation.update(level="ERROR", status_message=repr(exc)[:300])
+                        last_error = exc
             await asyncio.sleep(3)
 
     raise last_error

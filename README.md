@@ -34,6 +34,9 @@ Telegram Bot (Python)
     │
     │  image bytes
     ▼
+Agent graph (LangGraph)  ←── Reader agent today; more agents being added one per PR
+    │
+    ▼
 Google Gemini Flash  ←── free vision AI
     │
     │  structured JSON
@@ -74,6 +77,8 @@ The bot only **appends** rows — it never deletes or overwrites existing data.
 | AI Vision | Google Gemini Flash | Free tier |
 | Storage | Google Sheets | Free |
 | Hosting | Railway (one worker process) | Existing plan |
+| Agents | LangGraph | Free (open source) |
+| Tracing | Langfuse Cloud | Free tier |
 
 ---
 
@@ -122,6 +127,8 @@ python bot.py
 | `GEMINI_MODELS` | Optional. Comma-separated Gemini model IDs tried in order (default: `gemini-3.5-flash-lite,gemini-3.5-flash`) |
 | `ALLOWED_CHAT_IDS` | Optional. Comma-separated Telegram chat IDs allowed to use the bot; empty means anyone. `/start` shows your chat ID |
 | `ADMIN_CHAT_ID` | Optional. Chat ID that gets a Telegram alert when a chat outside the allowlist messages the bot |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | Optional. Turn on Langfuse tracing; one trace per receipt |
+| `LANGFUSE_BASE_URL` | Optional. Langfuse region (default `https://cloud.langfuse.com`) |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | Full JSON from your Google Cloud service account key (see below) |
 
 ### Google Service Account setup
@@ -152,6 +159,11 @@ grocery-receipt-bot/
 ├── receipt_parser.py    # Gemini vision API call and JSON extraction
 ├── sheets_writer.py     # Google Sheets append logic
 ├── review.py            # Duplicate and total checks run before saving
+├── tracing.py           # Langfuse setup, agent spans and scores
+├── agents/
+│   ├── graph.py         # The fixed graph of agents (START -> reader -> END)
+│   ├── state.py         # ReceiptCase: the record all agents share
+│   └── reader.py        # Reader agent: photo -> structured receipt
 ├── requirements.txt
 ├── Procfile             # Railway process definition
 ├── .env.example         # Template for environment variables
@@ -160,5 +172,6 @@ grocery-receipt-bot/
     ├── ARCHITECTURE.md  # Detailed technical design
     └── PRODUCT.md       # Product case study
 tests/
-└── test_review.py       # Unit tests for review.py (python -m unittest discover tests)
+├── test_review.py       # Unit tests for review.py (python -m unittest discover tests)
+└── test_graph.py        # Graph and tracing tests with a fake Gemini
 ```
