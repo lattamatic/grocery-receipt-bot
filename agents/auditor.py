@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import os
+import re
 
 import httpx
 
@@ -42,10 +43,15 @@ Look at the photo and work out why the numbers differ. Common causes:
 - a discount has the wrong sign, or was counted twice
 - tax is added below the items
 
+Your note tells the reader WHERE to look, not what the answer is. Name the line numbers or the section
+of the receipt to check again, and what kind of problem you suspect there. Never state a corrected
+amount, quantity or name: you may be misreading the photo yourself, and the reader must decide from
+the photo.
+
 Return JSON only:
 {{
-  "diagnosis": "one sentence: what went wrong",
-  "hint": "a specific instruction for the reader, naming the lines or section involved",
+  "diagnosis": "one sentence: what you suspect went wrong, without corrected values",
+  "hint": "which lines or section to check again, and why, without corrected values",
   "confident": true or false
 }}"""
 
@@ -54,6 +60,27 @@ def _numbered(receipt: dict) -> str:
     return "\n".join(
         f"{i + 1}. {item.get('name')}  {item.get('total')}" for i, item in enumerate(receipt.get("items") or [])
     )
+
+
+_AMOUNT = re.compile(r"-?\d+[.,]\d{2}\b")
+
+
+def without_new_amounts(hint: str, receipt: dict) -> str:
+    """Remove amounts the Reader never read, so the note points at lines instead of supplying values.
+
+    The prompt already forbids corrected values; this enforces it when the model ignores that.
+    """
+    known = {f"{float(v):.2f}" for v in
+             [receipt.get("total"), receipt.get("tax"), receipt.get("subtotal")]
+             + [i.get("total") for i in receipt.get("items") or []]
+             + [i.get("unit_price") for i in receipt.get("items") or []]
+             if isinstance(v, (int, float))}
+
+    def keep_known(match: re.Match) -> str:
+        value = f"{float(match.group().replace(',', '.')):.2f}"
+        return match.group() if value in known else "the printed amount"
+
+    return _AMOUNT.sub(keep_known, hint)
 
 
 def _usage(body: dict) -> dict[str, int]:
@@ -116,7 +143,10 @@ async def auditor(case: ReceiptCase) -> dict:
         if finding:
             logger.info("Auditor sends %s back to the Reader: %s", case.get("receipt_id"), finding.get("diagnosis"))
             audit["diagnosis"] = finding.get("diagnosis")
-            return {"audit": audit, "hint": str(finding["hint"]), "rereads": rereads + 1}
+            hint = without_new_amounts(str(finding["hint"]), receipt)
+            if hint != finding["hint"]:
+                logger.info("Removed suggested values from the Auditor's note")
+            return {"audit": audit, "hint": hint, "rereads": rereads + 1}
 
     # No more re-reads: hand over to the user, with repeated lines proposed for removal if any.
     audit["repeated"] = find_repeated_lines(receipt)

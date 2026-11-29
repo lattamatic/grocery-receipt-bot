@@ -166,6 +166,41 @@ class AuditorLoop(unittest.TestCase):
         self.assertEqual(case["audit"]["status"], "mismatch")
 
 
+class HintRules(unittest.TestCase):
+    def test_new_amounts_are_removed_from_the_note(self):
+        hint = "Re-examine line 8 ('Palets au beurre 125G'); the amount is 0.74, not 0.34."
+        reading = {"total": 13.83, "items": [{"name": "Palets au beurre 125G", "total": 0.34}]}
+        self.assertEqual(auditor.without_new_amounts(hint, reading),
+                         "Re-examine line 8 ('Palets au beurre 125G'); the amount is the printed amount, not 0.34.")
+
+    def test_note_without_values_is_unchanged(self):
+        hint = "Lines 5 and 6 may be in the loyalty savings section below the total."
+        self.assertEqual(auditor.without_new_amounts(hint, LOYALTY), hint)
+
+    def test_reader_is_told_the_note_can_be_wrong(self):
+        prompt = receipt_parser._prompt("check line 8", {"items": []})
+        self.assertIn("The reviewer can be wrong", prompt)
+        self.assertIn("photo is the only source of truth", prompt)
+
+    def test_wrong_value_in_hint_does_not_reach_the_reader(self):
+        seen = []
+        real = httpx.AsyncClient
+
+        def handle(request):
+            if request.url.host == "api.groq.com":
+                bad = {"diagnosis": "misread", "hint": "Line 4 is 9.99, not 0.34.", "confident": True}
+                return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(bad)}}]})
+            seen.append(request.content.decode())
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(LOYALTY)}]}}]})
+
+        with mock.patch.object(receipt_parser.httpx, "AsyncClient",
+                               lambda **kw: real(transport=httpx.MockTransport(handle), **kw)):
+            run(dict(CASE))
+        self.assertEqual(len(seen), 2)
+        self.assertNotIn("9.99", seen[1])
+        self.assertIn("Line 4 is the printed amount, not 0.34.", seen[1])
+
+
 class Tracing(unittest.TestCase):
     def test_reread_loop_shows_as_agents_in_order(self):
         exporter, client = EXPORTER, CLIENT
