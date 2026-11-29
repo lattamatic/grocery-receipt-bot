@@ -22,6 +22,10 @@ import receipt_parser
 import tracing
 from agents import auditor, bookkeeper, graph
 
+# Other test modules may import these first, so set the test settings on the modules directly.
+receipt_parser.GEMINI_MODELS = ["model-a", "model-b"]
+auditor.GROQ_API_KEY = "test-groq-key"
+
 # Never touch the real sheet: the Bookkeeper sees an empty sheet and "saves" by counting rows.
 bookkeeper.read_saved_receipts = lambda: []
 bookkeeper.append_receipt = lambda receipt, receipt_id: len(receipt["items"])
