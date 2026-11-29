@@ -90,7 +90,7 @@ Nothing below is measured yet; these are the metrics I would track and the targe
 ## Known limitations
 
 - **Duplicate detection relies on the date, total and store being read correctly.** Two different receipts from the same store on the same day with the same total would be flagged; the user can save anyway.
-- **Pending choices live in memory.** If the bot restarts before the user taps a button, the photo has to be sent again.
+- **Pending choices and retries need a persistent disk.** They are saved to `DATA_DIR`; without a volume there, a redeploy loses them.
 - **Accuracy is unverified at scale.** One of the first real receipts had a mismatch; there is no labelled test set yet.
 - **Dependence on a free tier.** Limits and model names change without notice; one model was retired between the n8n version and this one.
 - **Fixed category list.** Four categories, chosen to match existing data.

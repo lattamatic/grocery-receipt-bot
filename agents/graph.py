@@ -42,3 +42,12 @@ receipt_graph = build_graph()
 
 async def run_case(case: ReceiptCase) -> ReceiptCase:
     return await receipt_graph.ainvoke(case)
+
+
+async def stream_case(case: ReceiptCase):
+    """Yield (agent, case so far) each time an agent finishes; the last case is the final one."""
+    state = dict(case)
+    async for step in receipt_graph.astream(case, stream_mode="updates"):
+        for node, update in step.items():
+            state.update(update or {})
+            yield node, state
