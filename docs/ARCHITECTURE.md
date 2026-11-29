@@ -47,6 +47,8 @@ receipt                      (root span, user_id = chat ID, session_id = Receipt
 └── auditor                  (agent, final check)
 ```
 
+Every Google Sheets call is its own `sheet:<what>` step (for example `sheet:read item history` under the Categoriser, `sheet:read saved receipts` and `sheet:append rows` under the Bookkeeper), recording only how many rows were read or written. This shows how sheet time grows with the sheet.
+
 Scores on the trace:
 - `outcome`: saved, asked, reader_failed, no_items or save_failed.
 - `needed_user`: whether the user had to answer.

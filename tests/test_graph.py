@@ -236,14 +236,15 @@ class Tracing(unittest.TestCase):
         spans = sorted(exporter.get_finished_spans(), key=lambda s: s.start_time)
         parent = {s.context.span_id: s.name for s in spans}
         steps = [(s.name, parent.get(s.parent.span_id) if s.parent else None) for s in spans if s.name != "receipt"]
-        self.assertEqual(steps, [
-            ("reader", "receipt"), ("gemini:model-a", "reader"),
-            ("auditor", "receipt"), ("groq:qwen/qwen3.8-27b", "auditor"),
-            ("reader", "receipt"), ("gemini:model-a", "reader"),
-            ("auditor", "receipt"),
-            ("categoriser", "receipt"), ("gemini:model-a", "categoriser"),
-            ("bookkeeper", "receipt"),
-        ])
+        agents = [s for s in steps if s[1] == "receipt"]
+        self.assertEqual(agents, [("reader", "receipt"), ("auditor", "receipt"), ("reader", "receipt"),
+                                  ("auditor", "receipt"), ("categoriser", "receipt"), ("bookkeeper", "receipt")])
+        self.assertEqual(set(steps) - set(agents), {
+            ("gemini:model-a", "reader"), ("groq:qwen/qwen3.8-27b", "auditor"),
+            ("sheet:read categories", "categoriser"), ("sheet:read item history", "categoriser"),
+            ("gemini:model-a", "categoriser"),
+            ("sheet:read saved receipts", "bookkeeper"), ("sheet:append rows", "bookkeeper"),
+        })
 
     def test_trace_has_agent_and_model_spans_without_the_image(self):
         exporter, client = EXPORTER, CLIENT
@@ -257,13 +258,20 @@ class Tracing(unittest.TestCase):
         parent = {s.context.span_id: s.name for s in spans}
         tree = [(s.name, parent.get(s.parent.span_id) if s.parent else None) for s in spans]
         # receipt -> each agent -> one generation per model attempt
-        self.assertEqual(tree, [
-            ("receipt", None),
-            ("reader", "receipt"), ("gemini:model-a", "reader"), ("gemini:model-b", "reader"),
-            ("auditor", "receipt"),
-            ("categoriser", "receipt"), ("gemini:model-a", "categoriser"), ("gemini:model-b", "categoriser"),
-            ("bookkeeper", "receipt"),
+        self.assertEqual([t for t in tree if t[1] in (None, "receipt")], [
+            ("receipt", None), ("reader", "receipt"), ("auditor", "receipt"),
+            ("categoriser", "receipt"), ("bookkeeper", "receipt"),
         ])
+        self.assertEqual({t for t in tree if t[1] not in (None, "receipt")}, {
+            ("gemini:model-a", "reader"), ("gemini:model-b", "reader"),
+            ("sheet:read categories", "categoriser"), ("sheet:read item history", "categoriser"),
+            ("gemini:model-a", "categoriser"), ("gemini:model-b", "categoriser"),
+            ("sheet:read saved receipts", "bookkeeper"), ("sheet:append rows", "bookkeeper"),
+        })
+        # Sheet steps record only how many rows, never the sheet's contents.
+        sheet_outputs = [s.attributes.get("langfuse.observation.output") for s in spans if s.name.startswith("sheet:")]
+        self.assertIn('{"rows": 0}', sheet_outputs)
+        self.assertIn('{"rows_written": 1}', sheet_outputs)
         # Everything is one trace.
         self.assertEqual(len({s.context.trace_id for s in spans}), 1)
         # The failed model is marked as an error, the successful one has token usage.

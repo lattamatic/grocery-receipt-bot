@@ -8,6 +8,7 @@ record what the user had to do, so re-read and review choices can be tuned from 
 import logging
 import os
 
+import asyncio
 import functools
 
 from langfuse import Langfuse
@@ -64,3 +65,18 @@ def score(trace_id: str | None, name: str, value, data_type: str, comment: str |
                               name=name, value=value, data_type=data_type, comment=comment)
     except Exception:
         logger.exception("Could not record score %s", name)
+
+
+async def sheet_call(name: str, fn, *args):
+    """Run a blocking Google Sheets call in a thread, traced as its own step.
+
+    Only the size of the result goes into the trace, never the sheet's contents, so the time
+    spent on the sheet can be followed as it grows.
+    """
+    with langfuse.start_as_current_observation(name=f"sheet:{name}", as_type="tool") as span:
+        result = await asyncio.to_thread(fn, *args)
+        if isinstance(result, list):
+            span.update(output={"rows": len(result)})
+        elif isinstance(result, int):
+            span.update(output={"rows_written": result})
+        return result

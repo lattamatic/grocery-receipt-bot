@@ -11,6 +11,7 @@ from datetime import timedelta
 
 from review import find_duplicate
 from sheets_writer import append_receipt, delete_receipt, read_saved_receipts
+import tracing
 from tracing import agent
 
 from .state import ReceiptCase
@@ -21,7 +22,7 @@ UNDO_WINDOW = timedelta(hours=24)
 
 
 async def save(receipt: dict, receipt_id: str) -> int:
-    return await asyncio.to_thread(append_receipt, receipt, receipt_id)
+    return await tracing.sheet_call("append rows", append_receipt, receipt, receipt_id)
 
 
 async def undo(receipt_id: str) -> dict:
@@ -33,7 +34,7 @@ async def undo(receipt_id: str) -> dict:
 async def bookkeeper(case: ReceiptCase) -> dict:
     receipt = case["receipt"]
     try:
-        duplicate = find_duplicate(receipt, await asyncio.to_thread(read_saved_receipts))
+        duplicate = find_duplicate(receipt, await tracing.sheet_call("read saved receipts", read_saved_receipts))
     except Exception:
         logger.exception("Could not read the sheet for the duplicate check")
         duplicate = None
