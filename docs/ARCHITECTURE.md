@@ -13,11 +13,11 @@ The bot is moving to a fixed graph of agents built with LangGraph, one agent per
 | Concierge | Talks to the user in Telegram: live steps, questions, confirmations, retries | **Done** (`agents/concierge.py`), around the graph rather than in it |
 | Reader | Reads the photo into structured data with a vision model | **In the graph** (`agents/reader.py`) |
 | Auditor | Checks the reading; can send it back to the Reader once | **In the graph** (`agents/auditor.py`) |
-| Categoriser | Assigns categories, learning from corrections in the sheet | Still part of the Reader's prompt |
+| Categoriser | Assigns categories, learning from corrections in the sheet | **In the graph** (`agents/categoriser.py`) |
 | Bookkeeper | Checks duplicates, saves when nothing needs the user, handles Undo; the only agent that writes to the sheet | **In the graph** (`agents/bookkeeper.py`) |
 
 ```
-START -> reader -> auditor -> bookkeeper -> END
+START -> reader -> auditor -> categoriser -> bookkeeper -> END
            ^          |
            +----------+   only when the total doesn't match, at most AUDITOR_MAX_REREADS (1) times
 ```
@@ -27,6 +27,8 @@ START -> reader -> auditor -> bookkeeper -> END
 **How the Bookkeeper works.** It reads the sheet and looks for a duplicate: a saved receipt with the same date, total and store (a store that wasn't read doesn't rule out a match). With no duplicate and a total that matches, it saves straight away and the user gets the summary with an Undo button. Otherwise it decides "ask", and the bot shows the review buttons; a save chosen from those buttons also goes through the Bookkeeper. Undo deletes only rows whose Receipt ID matches exactly, and only within 24 hours of the Logged At time, so it needs no stored state and still works after a restart.
 
 **How the Concierge works.** It is not a node: it runs the graph with `stream_case`, which yields after each agent finishes, and edits one status message (a reply to the photo) to show each step. When the graph ends it confirms, asks or explains. If the Reader's models were unavailable, it queues the receipt in `bot_data["retries"]` with the Telegram file ID (Telegram keeps the photo, so nothing is stored) and a background task retries it at 5, 10, 20, 30 and then every 60 minutes for 24 hours. Retries stay silent until the Reader succeeds. Pending choices and the retry queue live in `bot_data`, which `PicklePersistence` saves to `DATA_DIR`, so both survive a restart when `DATA_DIR` is on a volume. Each attempt is its own Langfuse trace in the same session (the Receipt ID), with a `retry_attempt` score.
+
+**How the Categoriser works.** It reads the allowed categories (the **Categories** tab, or the default four until the owner adds one with `/category <name>`) and every saved item with its current category. For each line it looks for the most recent saved item with the same or a truncated name, so a category corrected by hand in the sheet is what it finds. It sends the lines, with those past categories marked "before:", to Gemini as a short text-only request, and is told to follow them unless the line is clearly a different product. Answers outside the allowed list keep the Reader's first guess; if the sheet or the model is unavailable, the Reader's categories are kept.
 
 All agents share one record, `ReceiptCase` (`agents/state.py`). Each agent reads it and returns only the fields it changes.
 
@@ -52,6 +54,8 @@ Scores on the trace:
 - `rereads`: how many times the Auditor sent the receipt back, with its diagnosis as the comment.
 - `reread_fixed`: whether the re-read made the total match (only on receipts that were re-read).
 - `undone`: added to the session (session ID = Receipt ID) when someone taps Undo.
+- `categories_changed`: items whose category differs from the Reader's first guess.
+- `categories_from_history`: items whose category matched their past category in the sheet.
 
 These scores, plus latency and tokens, are the measurements behind later decisions such as how many re-reads the Auditor may ask for. Image bytes are masked: a trace records only the image's type and size.
 

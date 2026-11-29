@@ -156,8 +156,12 @@ def _step_text(node: str, case: dict) -> str | None:
             why = (case.get("audit") or {}).get("diagnosis") or "the items don't add up to the total"
             return f"🔁 Something didn't add up: {html.escape(why)}\nReading the receipt again…"
         if (case.get("audit") or {}).get("status") == "mismatch":
-            return "⚠️ The total still doesn't match. Checking for duplicates…"
-        return "💾 Total checks out. Looking for duplicates and saving…"
+            return "⚠️ The total still doesn't match. Sorting items into categories…"
+        return "🏷️ Total checks out. Sorting items into categories…"
+    if node == "categoriser":
+        if (case.get("audit") or {}).get("status") == "mismatch":
+            return "🔎 Checking for duplicates…"
+        return "💾 Looking for duplicates and saving…"
     return None
 
 
@@ -223,6 +227,12 @@ async def _run(bot: Bot, bot_data: dict, job: dict) -> str:
     score(trace_id, "rereads", audit.get("rereads", 0), "NUMERIC", comment=audit.get("diagnosis"))
     if audit.get("rereads"):
         score(trace_id, "reread_fixed", 1 if status_value != "mismatch" else 0, "BOOLEAN")
+    if case.get("categorised"):
+        cat = case["categorised"]
+        score(trace_id, "categories_changed", cat["changed"], "NUMERIC",
+              comment="items whose category differs from the Reader's first guess")
+        score(trace_id, "categories_from_history", cat["followed_history"], "NUMERIC",
+              comment=f"{cat['with_history']} items had a past category in the sheet")
 
     if case.get("decision") == "saved":
         await confirm_saved(bot, status, receipt, case["saved_rows"], receipt_id, chat_id, job["sender"])

@@ -21,7 +21,9 @@ Our household tracks grocery spending at item level, and nobody wants to type re
    - **Total doesn't match:** the items don't add up to the printed total. If some lines look like repeats of other lines and removing them makes the total match, the bot lists them and offers *Remove N lines and save*. Otherwise it offers *Save* / *Don't save*.
 5. If the reading service is unavailable, the bot says so once, keeps retrying for up to 24 hours (5, 10, 20, 30, then every 60 minutes) and replies to the original photo when it's done, or says something isn't working if it gives up. Nobody has to resend.
 6. Tax printed below the items is recognised, so it doesn't trigger a warning.
-7. Any message without a photo gets a nudge to send one.
+7. Each item gets one of the household's categories. The Categoriser looks up items bought before and treats the category they have in the sheet now as a strong hint, so fixing a category in the sheet once teaches it for next time.
+8. `/category` lists the categories; the owner (`ADMIN_CHAT_ID`) can add one with `/category Baby`. Categories live in a **Categories** tab, created on first use.
+9. Any message without a photo gets a nudge to send one.
 
 ---
 
@@ -173,6 +175,7 @@ grocery-receipt-bot/
 │   ├── reader.py        # Reader agent: photo -> structured receipt (Gemini)
 │   ├── auditor.py       # Auditor agent: checks the total, asks Qwen for a hint, sends back once
 │   ├── bookkeeper.py    # Bookkeeper agent: duplicate check, the only writer to the sheet, Undo
+│   ├── categoriser.py   # Categoriser agent: categories from the sheet's history as a strong hint
 │   └── concierge.py     # Concierge agent: live steps, questions, confirmations, retries
 ├── requirements.txt
 ├── Procfile             # Railway process definition
@@ -185,5 +188,6 @@ tests/
 ├── test_review.py       # Unit tests for review.py (python -m unittest discover tests)
 ├── test_graph.py        # Graph and tracing tests with a fake Gemini and Groq
 ├── test_bookkeeper.py   # Save decisions, duplicate rule, Undo
-└── test_concierge.py    # Live steps, asking, copies, retries
+├── test_concierge.py    # Live steps, asking, copies, retries
+└── test_categoriser.py  # History matching, applying the model's answer, fallbacks
 ```

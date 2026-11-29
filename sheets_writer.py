@@ -125,3 +125,50 @@ def delete_receipt(receipt_id: str, max_age: timedelta = timedelta(hours=24), ws
     for start, end in reversed(blocks):
         ws.delete_rows(start, end)
     return {"rows": len(rows), "store": first[2] or None, "date": first[1] or None}
+
+
+# --- Categories -------------------------------------------------------------------------------
+
+DEFAULT_CATEGORIES = ["Groceries", "Personal care", "Household", "Other"]
+CATEGORIES_TAB = "Categories"
+
+
+def _categories_tab(create: bool = False):
+    book = _get_worksheet().spreadsheet
+    try:
+        return book.worksheet(CATEGORIES_TAB)
+    except gspread.WorksheetNotFound:
+        if not create:
+            return None
+        tab = book.add_worksheet(CATEGORIES_TAB, rows=50, cols=1)
+        tab.append_rows([["Category"]] + [[c] for c in DEFAULT_CATEGORIES], table_range="A1")
+        return tab
+
+
+def read_categories() -> list[str]:
+    """The allowed categories: the Categories tab if it exists, otherwise the default four."""
+    tab = _categories_tab()
+    if tab is None:
+        return list(DEFAULT_CATEGORIES)
+    names = [row[0].strip() for row in tab.get_all_values()[1:] if row and row[0].strip()]
+    return names or list(DEFAULT_CATEGORIES)
+
+
+def add_category(name: str) -> list[str]:
+    """Add a category (creating the Categories tab on first use) and return the full list."""
+    tab = _categories_tab(create=True)
+    existing = read_categories()
+    if name.lower() not in {c.lower() for c in existing}:
+        tab.append_rows([[name]], table_range="A1")
+        existing.append(name)
+    return existing
+
+
+def read_category_history() -> list[tuple[str, str]]:
+    """(item name, category) for every saved row, oldest first. Edits made in the sheet show up
+    here, which is how the Categoriser learns from corrections."""
+    return [
+        (row[3], row[4])
+        for row in _get_worksheet().get_all_values()[1:]
+        if len(row) > 4 and row[3] and row[4]
+    ]
