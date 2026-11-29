@@ -54,10 +54,13 @@ def agent(name: str):
     return wrap
 
 
-def score(trace_id: str | None, name: str, value, data_type: str, comment: str | None = None) -> None:
-    if not (ENABLED and trace_id):
+def score(trace_id: str | None, name: str, value, data_type: str, comment: str | None = None,
+          session_id: str | None = None) -> None:
+    """Score a trace, or a session (one Receipt ID) when the trace isn't known any more."""
+    if not (ENABLED and (trace_id or session_id)):
         return
     try:
-        langfuse.create_score(trace_id=trace_id, name=name, value=value, data_type=data_type, comment=comment)
+        langfuse.create_score(trace_id=trace_id, session_id=None if trace_id else session_id,
+                              name=name, value=value, data_type=data_type, comment=comment)
     except Exception:
         logger.exception("Could not record score %s", name)

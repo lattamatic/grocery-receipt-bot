@@ -64,18 +64,24 @@ def find_repeated_lines(receipt: dict) -> list[int]:
 def find_duplicate(receipt: dict, saved: list[dict]) -> dict | None:
     """Return the saved receipt that matches this one, or None.
 
-    A match is the same purchase date and the same total, or, when the date was not
-    readable, the same total and the same set of item names.
+    A match is the same purchase date, total and store, or, when the date was not readable,
+    the same total, store and set of item names. A store that wasn't read on either side
+    doesn't rule out a match.
     """
     total = _number(receipt.get("total"))
     if total is None:
         return None
     date = receipt.get("receipt_date") or ""
     names = sorted(_key(i.get("name")) for i in receipt["items"])
+    store = _key(receipt.get("store_name"))
 
     for other in saved:
         other_total = _number(other.get("total"))
         if other_total is None or abs(other_total - total) > 0.01:
+            continue
+        other_store = _key(other.get("store"))
+        # "LIDL" and "Lidl France SNC" are the same store.
+        if store and other_store and store not in other_store and other_store not in store:
             continue
         if date and other.get("date") == date:
             return other
