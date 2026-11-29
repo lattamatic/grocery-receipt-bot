@@ -1,14 +1,14 @@
 # grocery-receipt-bot
 
-A Telegram bot that reads grocery receipt photos and logs every line item to Google Sheets — automatically, using AI vision.
+A Telegram bot that reads grocery receipt photos and logs every line item to Google Sheets, run by a small team of AI agents that read, check, categorise and save each receipt, and are fully traced.
 
-Send a receipt photo → the bot extracts store name, date, items, prices → appends rows to your spreadsheet → confirms with a summary.
+Send a receipt photo → watch the agents work in one live-updating message → every item lands in your spreadsheet → Undo for 24 hours if anything is wrong.
 
 ## Why this exists
 
-Our household tracks grocery spending at item level, and nobody wants to type receipts into a spreadsheet. A no-code n8n workflow proved the idea, then its free trial ended. This is the rebuild: same one-gesture experience in Telegram, same spreadsheet, no new subscription.
+Our household tracks grocery spending at item level, and nobody wants to type receipts into a spreadsheet. A no-code n8n workflow proved the idea, then its free trial ended. Version 1 rebuilt it as one bot: same one-gesture experience in Telegram, same spreadsheet, no new subscription. Version 2 split that bot into five agents, one per pull request while the bot stayed live, so each kind of mistake has an owner, and to learn how agents work together.
 
-- **Product case study:** [docs/PRODUCT.md](docs/PRODUCT.md) covers the problem, users, decisions and trade-offs, what testing showed, and what comes next.
+- **Product case study:** [docs/PRODUCT.md](docs/PRODUCT.md) covers the problem, users, both versions, every decision and its trade-off, what testing showed (including a second model that made a correct reading worse), and what comes next.
 - **Technical design:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ## What the user sees
@@ -30,26 +30,22 @@ Our household tracks grocery spending at item level, and nobody wants to type re
 ## How it works
 
 ```
-You (Telegram)
-    │
-    │  photo of receipt
-    ▼
-Telegram Bot (Python)
-    │
-    │  image bytes
-    ▼
-Agent graph (LangGraph)  ←── Reader reads, Auditor checks and can ask for one re-read
-    │
-    ▼
-Google Gemini Flash  ←── free vision AI
-    │
-    │  structured JSON
-    ▼
-Google Sheets  ←── appends one row per line item
-    │
-    ▼
-Confirmation message back to you
+          ┌────────────────────────── Concierge ───────────────────────────┐
+photo ──▶ │  reader ──▶ auditor ──▶ categoriser ──▶ bookkeeper  ──▶ reply   │
+          │     ▲          │                                                │
+          │     └──────────┘  one re-read, with a note, if the total is off │
+          └─────────────────────────────────────────────────────────────────┘
 ```
+
+| Agent | Job | Built with |
+|---|---|---|
+| **Concierge** | Live progress, questions, confirmations to both users, 24-hour retries | Code around the graph |
+| **Reader** | Photo → store, date, items, prices, total | Gemini vision (free tier) |
+| **Auditor** | Checks the total; if it's off, a second model family points the Reader at the lines to re-check, once | Code + Qwen 3.8 27B on Groq (free tier) |
+| **Categoriser** | One category per item, using each item's past category in the sheet as a strong hint | Gemini (text) |
+| **Bookkeeper** | Duplicate check, the only writer to the sheet, 24-hour Undo | Code |
+
+The agents run in a fixed [LangGraph](https://github.com/langchain-ai/langgraph) graph and share one record per receipt. Every receipt is one [Langfuse](https://langfuse.com) trace: a step per agent, model call and spreadsheet call, with scores such as `needed_user`, `rereads`, `reread_fixed`, `categories_changed` and `undone`. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -61,7 +57,7 @@ Confirmation message back to you
 | Purchase Date | Date on the receipt (YYYY-MM-DD) |
 | Store | Store name from the receipt |
 | Item | Product description as printed |
-| Category | Groceries, Personal care, Household or Other |
+| Category | One of the household's categories: Groceries, Personal care, Household, Other, plus any added with `/category` |
 | Quantity | Number of units |
 | Unit Price | Price per unit |
 | Total Price | Line total (discount lines are negative) |
@@ -69,7 +65,7 @@ Confirmation message back to you
 | Receipt Total | Full receipt total |
 | Logged At | UTC timestamp when the bot saved the row |
 
-The bot only **appends** rows — it never deletes or overwrites existing data.
+The bot only **appends** rows. The one exception is **Undo**, which removes only the rows of that receipt (matched by exact Receipt ID) and only within 24 hours of saving.
 
 ---
 
@@ -157,6 +153,7 @@ python bot.py
 2. Railway → New Project → Deploy from GitHub repo
 3. Add all environment variables in Railway's Variables tab
 4. Set the start command to `python bot.py` or Railway will use the `Procfile` automatically
+5. Add a volume mounted at `/data` and set `DATA_DIR=/data`, so pending questions and queued retries survive redeploys
 
 ---
 
@@ -166,11 +163,11 @@ python bot.py
 grocery-receipt-bot/
 ├── bot.py               # Telegram handlers, allowlist gate and entry point
 ├── receipt_parser.py    # Gemini vision API call and JSON extraction
-├── sheets_writer.py     # Google Sheets append logic
+├── sheets_writer.py     # Google Sheets: append, read, Undo, categories
 ├── review.py            # Duplicate and total checks run before saving
-├── tracing.py           # Langfuse setup, agent spans and scores
+├── tracing.py           # Langfuse setup, agent and sheet steps, scores
 ├── agents/
-│   ├── graph.py         # The fixed graph: reader -> auditor, with one optional re-read
+│   ├── graph.py         # The fixed graph: reader -> auditor (-> re-read) -> categoriser -> bookkeeper
 │   ├── state.py         # ReceiptCase: the record all agents share
 │   ├── reader.py        # Reader agent: photo -> structured receipt (Gemini)
 │   ├── auditor.py       # Auditor agent: checks the total, asks Qwen for a hint, sends back once
