@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import os
@@ -201,12 +202,23 @@ async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+_retry_task: asyncio.Task | None = None
+
+
 async def _post_init(app: Application) -> None:
     # Retry receipts the Reader couldn't read, including ones queued before a restart.
-    app.create_task(retry_loop(app.bot, app.bot_data))
+    # A plain asyncio task, cancelled in _post_stop: Application.create_task warns when used
+    # before the application is running, and wouldn't stop the loop on shutdown.
+    global _retry_task
+    _retry_task = asyncio.create_task(retry_loop(app.bot, app.bot_data))
     queued = len(app.bot_data.get("retries", {}))
     if queued:
         logger.info("%s receipts waiting for a retry", queued)
+
+
+async def _post_stop(_: Application) -> None:
+    if _retry_task:
+        _retry_task.cancel()
 
 
 async def _flush_traces(_: Application) -> None:
@@ -224,6 +236,7 @@ def main() -> None:
         .token(TELEGRAM_TOKEN)
         .persistence(persistence)
         .post_init(_post_init)
+        .post_stop(_post_stop)
         .post_shutdown(_flush_traces)
         .build()
     )
