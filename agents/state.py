@@ -23,6 +23,9 @@ class ReceiptCase(TypedDict, total=False):
     hint: str | None  # note for the Reader; when set, the graph sends the receipt back for a re-read
     rereads: int
 
+    # Set by the Categoriser.
+    categorised: dict  # changed, with_history, followed_history
+
     # Set by the Bookkeeper.
     decision: str  # "saved" | "ask" | "save_failed"
     saved_rows: int

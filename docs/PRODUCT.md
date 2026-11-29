@@ -93,7 +93,7 @@ Nothing below is measured yet; these are the metrics I would track and the targe
 - **Pending choices and retries need a persistent disk.** They are saved to `DATA_DIR`; without a volume there, a redeploy loses them.
 - **Accuracy is unverified at scale.** One of the first real receipts had a mismatch; there is no labelled test set yet.
 - **Dependence on a free tier.** Limits and model names change without notice; one model was retired between the n8n version and this one.
-- **Fixed category list.** Four categories, chosen to match existing data.
+- **Categories learn only from the sheet.** A correction counts once it is made in the sheet; there is no correction by reply in Telegram yet.
 - **Privacy.** Receipt images are sent to a third-party AI API for processing.
 
 ## What I would do next

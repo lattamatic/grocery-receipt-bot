@@ -20,7 +20,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import receipt_parser
 import tracing
-from agents import auditor, bookkeeper, graph
+from agents import auditor, bookkeeper, categoriser, graph
 
 # Other test modules may import these first, so set the test settings on the modules directly.
 receipt_parser.GEMINI_MODELS = ["model-a", "model-b"]
@@ -29,6 +29,8 @@ auditor.GROQ_API_KEY = "test-groq-key"
 # Never touch the real sheet: the Bookkeeper sees an empty sheet and "saves" by counting rows.
 bookkeeper.read_saved_receipts = lambda: []
 bookkeeper.append_receipt = lambda receipt, receipt_id: len(receipt["items"])
+categoriser.read_categories = lambda: ["Groceries", "Personal care", "Household", "Other"]
+categoriser.read_category_history = lambda: []
 
 RECEIPT = {"store_name": "Lidl", "total": 2.0, "items": [{"name": "Pain", "total": 2.0}]}
 IMAGE = b"\xff\xd8 fake jpeg bytes"
@@ -58,7 +60,13 @@ def fake_gemini(fail_models=(), body=RECEIPT, reread_body=None, groq=HINT, groq_
         model = request.url.path.rsplit("/", 1)[-1].split(":")[0]
         if model in fail_models:
             return httpx.Response(503, json={"error": "overloaded"})
-        reread = "A reviewer compared" in request.content.decode()
+        text = request.content.decode()
+        if "You sort the items" in text:  # the Categoriser's call
+            if calls is not None:
+                calls.append("categorise")
+            answer = {"items": [{"line": 1, "category": "Groceries"}]}
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(answer)}]}}]})
+        reread = "A reviewer compared" in text
         if calls is not None:
             calls.append("reread" if reread else "read")
         answer = reread_body if (reread and reread_body is not None) else body
@@ -78,6 +86,11 @@ def run(case):
     return asyncio.run(graph.run_case(case))
 
 
+def uncategorised(receipt):
+    """The receipt without the categories the Categoriser added, for comparing with what Gemini read."""
+    return {**receipt, "items": [{k: v for k, v in i.items() if k != "category"} for i in receipt["items"]]}
+
+
 # One test client for the whole module: Langfuse keeps one client per public key.
 EXPORTER = InMemorySpanExporter()
 CLIENT = Langfuse(public_key="pk-test", secret_key="sk-test", base_url="http://localhost:9",
@@ -90,7 +103,7 @@ class ReaderInGraph(unittest.TestCase):
     def test_reads_the_receipt(self):
         with fake_gemini():
             case = run(dict(CASE))
-        self.assertEqual(case["receipt"], RECEIPT)
+        self.assertEqual(uncategorised(case["receipt"]), RECEIPT)
         self.assertEqual(case["model"], "model-a")
         self.assertIsNone(case["error"])
 
@@ -116,7 +129,7 @@ class AuditorLoop(unittest.TestCase):
         calls = []
         with fake_gemini(calls=calls):
             case = run(dict(CASE))
-        self.assertEqual(calls, ["read"])
+        self.assertEqual(calls, ["read", "categorise"])
         self.assertEqual(case["audit"]["status"], "ok")
         self.assertEqual(case["audit"]["rereads"], 0)
 
@@ -124,8 +137,8 @@ class AuditorLoop(unittest.TestCase):
         calls = []
         with fake_gemini(body=LOYALTY, reread_body=CORRECTED, calls=calls):
             case = run(dict(CASE))
-        self.assertEqual(calls, ["read", "groq", "reread"])
-        self.assertEqual(case["receipt"], CORRECTED)
+        self.assertEqual(calls, ["read", "groq", "reread", "categorise"])
+        self.assertEqual(uncategorised(case["receipt"]), CORRECTED)
         self.assertEqual(case["audit"]["status"], "ok")
         self.assertEqual(case["audit"]["rereads"], 1)
         self.assertIn("loyalty", case["audit"]["diagnosis"])
@@ -134,7 +147,7 @@ class AuditorLoop(unittest.TestCase):
         calls = []
         with fake_gemini(body=LOYALTY, calls=calls):  # the re-read makes the same mistake
             case = run(dict(CASE))
-        self.assertEqual(calls, ["read", "groq", "reread"])
+        self.assertEqual(calls, ["read", "groq", "reread", "categorise"])
         self.assertEqual(case["audit"]["status"], "mismatch")
         # The existing repeated-line fix is still proposed to the user.
         self.assertEqual(sorted(case["audit"]["repeated"]), [2, 3])
@@ -143,7 +156,7 @@ class AuditorLoop(unittest.TestCase):
         calls = []
         with fake_gemini(body=LOYALTY, groq_status=503, calls=calls):
             case = run(dict(CASE))
-        self.assertEqual(calls, ["read", "groq"])
+        self.assertEqual(calls, ["read", "groq", "categorise"])
         self.assertEqual(case["audit"]["status"], "mismatch")
         self.assertEqual(case["audit"]["rereads"], 0)
 
@@ -163,7 +176,7 @@ class AuditorLoop(unittest.TestCase):
                                lambda **kw: real(transport=httpx.MockTransport(handle), **kw)), \
                 mock.patch.object(receipt_parser.asyncio, "sleep", mock.AsyncMock()):
             case = run(dict(CASE))
-        self.assertEqual(case["receipt"], LOYALTY)
+        self.assertEqual(uncategorised(case["receipt"]), LOYALTY)
         self.assertIsNone(case["error"])
         self.assertEqual(case["audit"]["status"], "mismatch")
 
@@ -171,7 +184,7 @@ class AuditorLoop(unittest.TestCase):
         calls = []
         with fake_gemini(body=LOYALTY, calls=calls), mock.patch.object(auditor, "GROQ_API_KEY", None):
             case = run(dict(CASE))
-        self.assertEqual(calls, ["read"])
+        self.assertEqual(calls, ["read", "categorise"])
         self.assertEqual(case["audit"]["status"], "mismatch")
 
 
@@ -199,6 +212,8 @@ class HintRules(unittest.TestCase):
             if request.url.host == "api.groq.com":
                 bad = {"diagnosis": "misread", "hint": "Line 4 is 9.99, not 0.34.", "confident": True}
                 return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(bad)}}]})
+            if "You sort the items" in request.content.decode():
+                return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": '{"items": []}'}]}}]})
             seen.append(request.content.decode())
             return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(LOYALTY)}]}}]})
 
@@ -226,6 +241,7 @@ class Tracing(unittest.TestCase):
             ("auditor", "receipt"), ("groq:qwen/qwen3.8-27b", "auditor"),
             ("reader", "receipt"), ("gemini:model-a", "reader"),
             ("auditor", "receipt"),
+            ("categoriser", "receipt"), ("gemini:model-a", "categoriser"),
             ("bookkeeper", "receipt"),
         ])
 
@@ -237,16 +253,21 @@ class Tracing(unittest.TestCase):
             with client.start_as_current_observation(name="receipt"):
                 run(dict(CASE))
         client.flush()
-        spans = exporter.get_finished_spans()
+        spans = sorted(exporter.get_finished_spans(), key=lambda s: s.start_time)
         parent = {s.context.span_id: s.name for s in spans}
-        tree = {s.name: parent.get(s.parent.span_id) if s.parent else None for s in spans}
-        # receipt -> reader agent -> one generation per model attempt
-        self.assertEqual(tree, {"receipt": None, "reader": "receipt", "auditor": "receipt", "bookkeeper": "receipt",
-                                "gemini:model-a": "reader", "gemini:model-b": "reader"})
+        tree = [(s.name, parent.get(s.parent.span_id) if s.parent else None) for s in spans]
+        # receipt -> each agent -> one generation per model attempt
+        self.assertEqual(tree, [
+            ("receipt", None),
+            ("reader", "receipt"), ("gemini:model-a", "reader"), ("gemini:model-b", "reader"),
+            ("auditor", "receipt"),
+            ("categoriser", "receipt"), ("gemini:model-a", "categoriser"), ("gemini:model-b", "categoriser"),
+            ("bookkeeper", "receipt"),
+        ])
         # Everything is one trace.
         self.assertEqual(len({s.context.trace_id for s in spans}), 1)
         # The failed model is marked as an error, the successful one has token usage.
-        attrs = {s.name: dict(s.attributes) for s in spans}
+        attrs = {s.name: dict(s.attributes) for s in spans if parent.get(s.parent.span_id if s.parent else None) != "categoriser"}
         self.assertEqual(attrs["gemini:model-a"].get("langfuse.observation.level"), "ERROR")
         self.assertIn("1200", json.dumps(attrs["gemini:model-b"]))
         # Raw image bytes never leave the process.

@@ -79,6 +79,7 @@ class LiveSteps(unittest.TestCase):
                                "hint": "check lines 3-4", "rereads": 1}),
                   ("reader", {"receipt": RECEIPT, "error": None, "hint": None}),
                   ("auditor", {"audit": {"status": "ok", "rereads": 1, "diagnosis": "loyalty lines included"}, "hint": None}),
+                  ("categoriser", {"categorised": {"changed": 0, "with_history": 0, "followed_history": 0}}),
                   ("bookkeeper", {"decision": "saved", "saved_rows": 2, "duplicate": None})]
         with steps(*reread):
             self.assertEqual(run(bot, data, JOB), "saved")
@@ -89,8 +90,9 @@ class LiveSteps(unittest.TestCase):
         self.assertTrue(texts[1].startswith("🔎 Read 2 lines. Checking the total…"))
         self.assertIn("Something didn't add up: loyalty lines included", texts[2])
         self.assertTrue(texts[3].startswith("🔎 Read 2 lines. Checking the total again…"))
-        self.assertTrue(texts[4].startswith("💾 Total checks out"))
-        self.assertTrue(texts[5].startswith("✅ Saved 2 items"))
+        self.assertTrue(texts[4].startswith("🏷️ Total checks out. Sorting items into categories…"))
+        self.assertTrue(texts[5].startswith("💾 Looking for duplicates and saving…"))
+        self.assertTrue(texts[6].startswith("✅ Saved 2 items"))
         # The first message replies to the photo; the copy goes to the other allowed chat.
         self.assertEqual(status.chat_id, 1)
         self.assertEqual(status.sent_kw["reply_parameters"].message_id, 7)
@@ -100,9 +102,10 @@ class LiveSteps(unittest.TestCase):
     def test_a_total_that_still_does_not_match_is_not_called_fine(self):
         bot, data = FakeBot(), {}
         with steps(SAVED_RUN[0], ("auditor", {"audit": {"status": "mismatch", "rereads": 1}, "hint": None}),
-                   ("bookkeeper", {"decision": "ask", "duplicate": None})):
+                   ("categoriser", {}), ("bookkeeper", {"decision": "ask", "duplicate": None})):
             run(bot, data, JOB)
-        self.assertEqual(bot.sent[0].texts[2], "⚠️ The total still doesn't match. Checking for duplicates…")
+        self.assertEqual(bot.sent[0].texts[2], "⚠️ The total still doesn't match. Sorting items into categories…")
+        self.assertEqual(bot.sent[0].texts[3], "🔎 Checking for duplicates…")
 
     def test_ask_keeps_the_choice_with_the_sender(self):
         bot, data = FakeBot(), {}

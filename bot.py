@@ -1,5 +1,6 @@
 import asyncio
 import html
+import re
 import logging
 import os
 
@@ -23,7 +24,7 @@ load_dotenv()
 from agents.bookkeeper import save as bookkeeper_save, undo as bookkeeper_undo
 from agents.concierge import ALLOWED_CHAT_IDS, confirm_saved, process_receipt, retry_loop
 from review import without_lines
-from sheets_writer import UndoExpired
+from sheets_writer import UndoExpired, add_category, read_categories
 from tracing import langfuse, score
 
 logging.basicConfig(
@@ -88,6 +89,32 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Hi! Send me a photo of a grocery receipt and I'll log every item to your spreadsheet.\n\n"
         f"Your chat ID is {update.effective_chat.id}."
+    )
+
+
+async def category(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/category lists the categories; /category <name> adds one (bot owner only)."""
+    name = " ".join(context.args).strip()
+    if not name:
+        current = await asyncio.to_thread(read_categories)
+        await update.message.reply_text(
+            "Categories: " + ", ".join(current) + "\n\nTo add one: /category <name>, e.g. /category Baby"
+        )
+        return
+    if ADMIN_CHAT_ID is None or update.effective_chat.id != ADMIN_CHAT_ID:
+        await update.message.reply_text("Only the bot's owner can add categories.")
+        return
+    if len(name) > 30 or not re.fullmatch(r"[\w&' -]+", name):
+        await update.message.reply_text("Please use a short name (up to 30 letters, numbers or spaces).")
+        return
+    current = await asyncio.to_thread(read_categories)
+    if name.lower() in {c.lower() for c in current}:
+        await update.message.reply_text(f"{name} is already a category.")
+        return
+    current = await asyncio.to_thread(add_category, name)
+    logger.info("Category %r added by chat %s", name, update.effective_chat.id)
+    await update.message.reply_text(
+        f"✅ Added the category {name}. New receipts can use it from now on.\n\nCategories: " + ", ".join(current)
     )
 
 
@@ -242,6 +269,7 @@ def main() -> None:
     )
     app.add_handler(MessageHandler(filters.ALL, gate), group=-1)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("category", category))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
     app.add_handler(MessageHandler(~filters.COMMAND, handle_other))
     app.add_handler(CallbackQueryHandler(handle_review, pattern=r"^(fix|save|drop):"))
