@@ -105,7 +105,8 @@ async def categoriser(case: ReceiptCase) -> dict:
     items = receipt.get("items") or []
     try:
         categories, history = await asyncio.gather(
-            asyncio.to_thread(read_categories), asyncio.to_thread(read_category_history)
+            tracing.sheet_call("read categories", read_categories),
+            tracing.sheet_call("read item history", read_category_history),
         )
     except Exception:
         logger.exception("Categoriser could not read the sheet; keeping the Reader's categories")
