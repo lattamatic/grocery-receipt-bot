@@ -2,11 +2,11 @@
 
 ## Overview
 
-grocery-receipt-bot is a stateless Telegram bot. Each incoming photo triggers a linear pipeline: download → AI parse → spreadsheet append → confirm. There is no database; Google Sheets is the only persistence layer.
+grocery-receipt-bot is a Telegram bot run by five agents. The Concierge receives each photo and runs a fixed LangGraph graph (Reader → Auditor → Categoriser → Bookkeeper, with at most one re-read), showing each step to the user. Google Sheets holds the data; a small volume holds pending questions and queued retries.
 
-## Agent graph (in progress)
+## Agent graph
 
-The bot is moving to a fixed graph of agents built with LangGraph, one agent per pull request, so that each step replaces the matching part of `bot.py` while the bot keeps working.
+The graph was built one agent per pull request, each replacing the matching part of the original single bot while it kept working.
 
 | Agent | Job | Status |
 |---|---|---|
@@ -66,32 +66,27 @@ These scores, plus latency and tokens, are the measurements behind later decisio
 ## Component diagram
 
 ```
-┌─────────────┐       photo        ┌───────────────────┐
-│   Telegram  │ ────────────────▶  │     bot.py        │
-│   (user)    │ ◀────────────────  │  (Application)    │
-└─────────────┘   confirmation     └────────┬──────────┘
-                                            │
-                              ┌─────────────┴──────────────┐
-                              │                            │
-                     ┌────────▼────────┐       ┌──────────▼────────┐
-                     │ receipt_parser  │       │  sheets_writer    │
-                     │  (Gemini API)   │       │  (gspread)        │
-                     └────────┬────────┘       └──────────┬────────┘
-                              │                            │
-                     ┌────────▼────────┐       ┌──────────▼────────┐
-                     │ Gemini Flash│       │  Google Sheets    │
-                     │  (Google API)   │       │  (Spreadsheet)    │
-                     └─────────────────┘       └───────────────────┘
+┌──────────┐  photo / buttons   ┌────────────────────────────────────────────────┐
+│ Telegram │ ─────────────────▶ │ bot.py (handlers, allowlist gate)              │
+│  (users) │ ◀───────────────── │   └─ agents/concierge.py ── stream_case() ──┐  │
+└──────────┘ live steps, replies└─────────────────────────────────────────────│──┘
+                                                                              ▼
+            agents/graph.py:  reader ──▶ auditor ──▶ categoriser ──▶ bookkeeper
+                                 │          │            │               │
+                          Gemini vision  Qwen (Groq)  Gemini text   Google Sheets
+                                                     + Sheets read   (read, append, Undo)
 ```
+
+Everything inside a receipt is traced to Langfuse (`tracing.py`); pending questions and retries are saved to `DATA_DIR` by `PicklePersistence`.
 
 ---
 
 ## Data flow
 
 1. **Telegram webhook/poll** — `python-telegram-bot` polls the Telegram API for new updates.
-2. **Photo handler** (`bot.py:handle_photo`) — downloads the highest-resolution photo variant from Telegram's CDN as raw bytes.
-3. **Receipt parser** (`receipt_parser.py:parse_receipt`) — base64-encodes the image, sends a multipart prompt to Gemini Flash REST API, strips any markdown code fences from the response, and returns a plain Python dict.
-4. **Review** (`review.py`) — before anything is written, the receipt is checked for (a) a duplicate: a receipt already in the sheet with the same purchase date, total and store, or the same total, store and item names when the date is unreadable; and (b) a total mismatch: items that don't add up to the printed total, allowing for tax added below the items. On a mismatch where the items exceed the total, it looks for up to three lines whose names repeat another line's name and whose amounts account exactly for the excess. If either check fires, the bot replies with inline buttons and keeps the parsed receipt in `bot_data` (saved to disk) until the user chooses; nothing is written until then.
+2. **Photo handler** (`bot.py:handle_photo`) — hands the photo's Telegram file ID to the Concierge (`agents/concierge.py:process_receipt`), which downloads it and runs the graph, editing one status message as each agent finishes.
+3. **Reader** (`agents/reader.py`, using `receipt_parser.py:parse_receipt`) — base64-encodes the image, sends a multipart prompt to Gemini Flash REST API, strips any markdown code fences from the response, and returns a plain Python dict.
+4. **Auditor, Categoriser and Bookkeeper** (`agents/`, using the checks in `review.py`) — before anything is written, the receipt is checked for (a) a duplicate: a receipt already in the sheet with the same purchase date, total and store, or the same total, store and item names when the date is unreadable; and (b) a total mismatch: items that don't add up to the printed total, allowing for tax added below the items. On a mismatch where the items exceed the total, it looks for up to three lines whose names repeat another line's name and whose amounts account exactly for the excess. If either check fires, the bot replies with inline buttons and keeps the parsed receipt in `bot_data` (saved to disk) until the user chooses; nothing is written until then.
 5. **Sheets writer** (`sheets_writer.py:append_receipt`) — creates one spreadsheet row per line item. If the sheet is empty it inserts a header row first. Uses `append_rows` (never `update`) so existing data is never touched.
 6. **Confirmation** — the Concierge edits its status message with an HTML summary of what was saved and an Undo button, and sends a copy to the other allowed chats.
 

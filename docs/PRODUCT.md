@@ -1,17 +1,17 @@
 # Product case study: grocery-receipt-bot
 
-How a two-person household kept its grocery log alive after the automation tool it ran on became a paid subscription, and what I decided along the way.
+How a two-person household kept its grocery log alive after the automation tool it ran on became a paid subscription, and how I then rebuilt the bot as a small team of AI agents: to make it better at catching its own mistakes, and to learn how agents work together.
 
 ## Summary
 
 | | |
 |---|---|
-| **Problem** | Logging grocery spend item by item is useful and nobody wants to type it |
+| **Problem** | Logging grocery spend item by item is useful, and nobody wants to type it |
 | **Users** | Two people in one household, sharing one spreadsheet |
-| **Solution** | Send a receipt photo to a Telegram bot; every line item lands in Google Sheets |
-| **My role** | Product owner and reviewer: scope, decisions, acceptance testing, PR review. The code was written with an AI coding assistant |
-| **Status** | Live, replacing an earlier no-code (n8n) version |
-| **Running cost** | No new subscriptions: free AI tier, free Sheets, a worker on a hosting plan I already had |
+| **Solution** | Send a receipt photo to a Telegram bot. Five agents read it, check it, categorise it and log every line item in Google Sheets |
+| **My role** | Product owner and tech lead: scope, every product decision, acceptance testing, PR review. The code was written with an AI coding assistant |
+| **Status** | Live. Version 1 (one bot) replaced an n8n workflow; version 2 (five agents) replaced version 1, one agent at a time |
+| **Running cost** | No new subscriptions: free AI tiers (Gemini, Groq), free Sheets, free Langfuse tier, a worker on a hosting plan I already had |
 
 ## The problem
 
@@ -32,10 +32,11 @@ Two constraints came from the users rather than the technology:
 
 **Goals**
 
-1. Same user experience as the n8n version: send a photo, get a confirmation.
+1. Same experience as the n8n version: send a photo, get a confirmation.
 2. No new recurring cost.
-3. Continuity of data: new rows must be indistinguishable in shape from the rows already in the sheet.
-4. The user can tell when the bot may have got something wrong.
+3. Continuity of data: new rows look exactly like the rows already in the sheet.
+4. The bot catches its own likely mistakes and either fixes them or asks, instead of saving bad rows.
+5. (Version 2) Every step is observable, so decisions can be made from measurements rather than guesses.
 
 **Non-goals (for now)**
 
@@ -43,68 +44,137 @@ Two constraints came from the users rather than the technology:
 - Receipts other than groceries, or multi-household use.
 - Perfect extraction. The aim is to be right most of the time and honest when not.
 
-## Solution
+---
+
+## Version 1: one bot
 
 ```
 Receipt photo in Telegram  →  vision model extracts JSON  →  one row per item in Google Sheets  →  summary reply
 ```
 
-A message without a photo gets a short nudge to send one. Each receipt's rows share a Receipt ID, so a bad capture can be found and removed as a unit. Technical detail is in [ARCHITECTURE.md](ARCHITECTURE.md).
-
-## Decisions and trade-offs
+**Key decisions**
 
 | Decision | Why | What it costs |
 |---|---|---|
 | Keep Telegram as the only interface | Zero onboarding for either user; the habit from the n8n version carries over unchanged | No rich UI for corrections; fixes happen in the sheet |
 | Keep the existing sheet schema exactly | Weeks of history stay usable with no migration | The schema inherited some choices I might not make from scratch |
-| Free-tier Gemini instead of a paid vision API | Meets the "no new recurring cost" goal | Capacity is not guaranteed (see below) |
-| Try the lighter model first, fall back to the larger one | In testing the larger free-tier models were frequently overloaded while the lighter one answered in seconds | Possibly lower accuracy on hard receipts; not yet measured |
+| Free-tier Gemini, lighter model first, larger one as fallback | Meets "no new cost"; in testing the larger free-tier models were often overloaded while the lighter one answered in seconds | Capacity is not guaranteed |
 | Append-only writes | The bot can never damage existing data, which made it safe to point at the real sheet from day one | Mistakes that get through must be cleaned by hand, so checks happen before saving |
-| Ask before saving when something looks wrong | A possible duplicate or a total that doesn't add up is shown to the user with a proposed fix and one-tap buttons, instead of being saved with a warning | One extra tap on the receipts that need it |
-| Only propose removing lines that repeat another line | A fix the user can trust: the bot never suggests dropping an arbitrary item just to make the numbers match | Some mismatches get no proposed fix, only Save / Don't save |
-| Optional allowlist of chat IDs | The bot writes to a personal sheet; only known chats should be able to | A new user needs a one-time setup step |
-| Long polling rather than webhooks | No public endpoint to secure; simplest thing that runs as a background worker | Only one instance can run at a time |
+| Ask before saving when something looks wrong | A possible duplicate or a total that doesn't add up is shown with a proposed fix and one-tap buttons | One extra tap on the receipts that need it |
+| Allowlist of chat IDs, with an alert to me when anyone else tries | The bot writes to a personal sheet | A new user needs a one-time setup step |
 
-## What testing showed
+**What testing showed**
 
-These are observations from acceptance testing, not a benchmark.
+- **Model availability mattered more than model quality.** A real receipt failed after about 100 seconds on an overloaded model. Timing six models side by side changed the design from "pick the best model" to "use an ordered fallback list".
+- **A warning is not a fix.** A butcher's receipt seemed €1.44 short; it was tax added below the items, so the check learned to accept items plus tax. Two weeks in, a hand review of all 62 saved items found 8 bad rows: one receipt sent twice, and two stray lines on another. The warning had fired, but the rows were already saved. That changed the design from "save, then warn" to "check, then ask".
+- **Hidden migration work.** A retired model, a webhook still pointing at the old workflow, and a different column layout were all invisible in the six-box diagram I started from.
 
-- **Model availability mattered more than model quality.** On the day of testing, the default larger model returned "high demand" errors and timeouts; a real receipt failed after about 100 seconds. Timing six models side by side showed two lighter models answering in about 2 seconds while three larger ones failed. That one comparison changed the design from "pick the best model" to "use an ordered fallback list".
-- **End to end in seconds.** Once deployed, a real receipt went from photo to saved rows in about 3 seconds.
-- **The first real receipt exposed an accuracy gap.** A butcher's receipt with weighed items produced three lines summing to €26.17 against a printed total of €27.61. The same reading came back on a second attempt, which at first looked like a skipped line. This is what prompted the mismatch warning: I could not make extraction perfect in an afternoon, but I could make the failure visible to the user. The gap turned out to be tax added on top of the item prices, so the rows were right and the first version of the warning was a false alarm; the check now accepts items plus tax as a match.
-- **A data review found what the warning alone did not prevent.** Two weeks in, I checked all 62 saved items by hand. Categories were right on every product. But 8 rows were wrong: one receipt had been sent twice, and a second receipt had two stray lines repeating items already listed, which made its items add up to 0.40 more than its total. The warning had flagged the second case, but the rows were already saved. That changed the design from "save, then warn" to "check, then ask": duplicates and mismatches now stop for a decision, with a proposed fix when one can be found safely.
-- **Hidden migration work.** The old model had been retired, the bot was still registered to the old workflow's webhook, and the existing sheet had a different column layout from the first draft. None of this was visible from the workflow diagram I started from.
+---
 
-## How I would measure success
+## Version 2: a team of agents
 
-Nothing below is measured yet; these are the metrics I would track and the targets I would hold the product to.
+### Why rebuild something that worked
 
-| Metric | Why it matters | Target |
+Two reasons, and I was explicit that both counted:
+
+1. **Learning.** I wanted to understand how agents hand work to each other, where they fail, and how to observe them, on a product I use every week rather than a demo.
+2. **Product.** Version 1's failures each had a different cause: misreading the photo, numbers that don't add up, duplicates, wrong categories, an unavailable model. In one bot they were tangled in one function. Giving each concern an owner made each one testable, traceable and improvable on its own.
+
+### The agents
+
+```
+          ┌────────────────────────── Concierge ───────────────────────────┐
+photo ──▶ │  reader ──▶ auditor ──▶ categoriser ──▶ bookkeeper  ──▶ reply   │
+          │     ▲          │                                                │
+          │     └──────────┘  one re-read, with a note, if the total is off │
+          └─────────────────────────────────────────────────────────────────┘
+```
+
+| Agent | Job | How it works | Why it exists |
+|---|---|---|---|
+| **Concierge** | Everything the user sees | Code around the graph: live progress, questions, confirmations, retries | One voice to the user, however many agents work behind it |
+| **Reader** | Photo → structured receipt | Gemini vision | Reading is the hardest step and the most likely to fail |
+| **Auditor** | Is the reading right? | Code checks the total; on a mismatch, a different model family (Qwen on Groq) looks at the photo and writes a note for one re-read | A second pair of eyes that doesn't share the Reader's blind spots |
+| **Categoriser** | One category per item | Gemini text, with each item's past category in the sheet as a strong hint | Learns from corrections without anyone retraining anything |
+| **Bookkeeper** | The only writer to the sheet | Code: duplicate check, save, Undo | One place that can damage data, so one place to make safe |
+
+All agents share one record (the "receipt case") and run in a fixed LangGraph graph. Every receipt is one Langfuse trace, with a step per agent, a step per model call and a step per spreadsheet call.
+
+### How I ran the rebuild
+
+- **One agent per pull request, while the bot stayed live.** I chose this over a big-bang rewrite because that is how a real product with users changes: each PR replaced one part of the old bot and shipped on its own. Five agent PRs plus three follow-ups, each reviewed and merged by me, each tested live before the next.
+- **Measure before changing.** The first PR changed nothing users could see. It only added tracing and scores, so later decisions had a baseline.
+- **Fixed graph first, supervisor later.** A supervisor agent that decides the order of work is more flexible, but harder to test and to reason about. For a pipeline with a known order, a fixed graph was enough. I've kept the supervisor pattern for future use cases where the order genuinely varies.
+
+### Decisions I made
+
+| Decision | Options considered | What I chose and why |
 |---|---|---|
-| Receipts captured per week, per user | The product only works if both people keep using it | No drop versus the n8n period |
-| Share of receipts with a total mismatch warning | Proxy for extraction accuracy | Under 10%, trending down |
-| Share of captures that fail and need a resend | Reliability of a free-tier dependency | Under 5% |
-| Manual corrections in the sheet | The real cost of errors to the user | Trending down |
-| Monthly running cost | The reason the rebuild exists | No new spend |
+| Auditor's model | Same model as the Reader; another Gemini; another provider | **A different family (Qwen 3.8 27B on Groq, free tier).** Same-family checking tends to agree with its own mistakes. Cost: a second provider and a second rate limit to depend on |
+| Re-reads before asking the user | 0 to 3 | **1, and measure.** Each re-read costs time and free-tier calls; `rereads` and `reread_fixed` scores will show whether more would help |
+| What the Auditor tells the Reader | A specific hint; a plain "read again" | **A specific hint**, later tightened (see below) |
+| When the Auditor is happy | Ask every time; save with Undo | **Save automatically with a 24-hour Undo.** Better for the user, and `undone` shows how often auto-save was wrong |
+| Who sees what | Each sees their own; both get copies | **Both get every confirmation**, with Undo; each person approves their own receipts |
+| While agents work | One "Analysing…" message; live steps | **Live steps.** Users of AI products should see what is happening, and it costs nothing: they are message edits, not model calls |
+| When the reading model is down | Ask the user to resend; retry | **Say so once, retry for 24 hours, reply to the original photo**, then say clearly if it gave up |
+| Categories | Fixed four; user-defined | **Keep four, let me add more with `/category`** (only me) |
+| How categories learn | From the sheet; from Telegram rules | **From the sheet, as a strong hint.** The sheet is where corrections already happen |
+| Loyalty-card savings | Record them; ignore them | **Ignore them** |
+| What counts as a duplicate | Date + total; + store; same photo | **Same date, total and store** |
+| Growing sheet cost | Cache, read less, keep a lookup | **Measure first.** Each sheet call is now its own traced step |
+
+### What testing showed
+
+- **A confident second opinion can make things worse.** In a live test, Qwen said a line read as 0.34 "is 0.74". The photo says 0.34, and the Reader, which had read it correctly, changed it to 0.74 on its re-read. The safety net held (a re-read that doesn't fix the total is never saved, so I was asked), but the hint made the reading worse. I changed the rule to **"point, don't answer"**: the Auditor may say which lines to look at but never what the value is (enforced in code, not only in the prompt), and the Reader is told the photo outranks the note. Re-running the same receipt: the correct value survived 3 of 3 times. The loyalty-card case the hint was built for: still fixed 3 of 3 times.
+- **The original bug was a loyalty section, not repeated lines.** Two lines I had first read as "repeats" were a "with your card you saved" section below the total. The Reader now skips sections outside the purchase list, and when it doesn't, the Auditor's note points at that section by name.
+- **The model is a minority of the wait.** On one receipt, Gemini took 1.9 s of 4.4 s; downloading the photo and reading the spreadsheet took the rest. Later the Bookkeeper (2.2 s, two spreadsheet calls) took longer than the Reader.
+- **"Strong hint" behaves as designed, which can surprise.** After adding a Baby category, baby wipes went to Baby, but nappies stayed in Personal care, because that is what the sheet said. One correction in the sheet changes it from then on.
+- **Free tiers have shapes, not just sizes.** Groq allows 8,000 tokens per minute and one audit uses about 1,700, so back-to-back tests hit the limit. For two people it never matters; the Auditor skips the re-read and asks instead.
+- **State has to live somewhere.** Pending questions and the retry queue live on a small Railway volume. A question asked before a restart could still be answered after it.
+
+### What is measured now
+
+Every receipt trace carries:
+- `outcome`
+- `needed_user` and `user_choice`
+- `rereads` and `reread_fixed`
+- `categories_changed` and `categories_from_history`
+- `retry_attempt`
+- `undone`, recorded on the receipt's session
+
+It also records latency and tokens per agent and per model call, and how many rows each spreadsheet call reads or writes. These answer the questions I deferred: is one re-read enough, how often is auto-save undone, how often does the Categoriser overrule the Reader, and when does the growing sheet start to cost real time.
+
+| Metric | Target |
+|---|---|
+| Receipts that need the user (`needed_user`) | Under 10%, trending down |
+| Re-reads that fix the total (`reread_fixed`) | Over half; otherwise the re-read isn't worth its time |
+| Auto-saved receipts that get undone (`undone`) | Under 5% |
+| Captures that fail even after retries | Under 1% |
+| Monthly running cost | No new spend |
 
 ## Known limitations
 
-- **Duplicate detection relies on the date, total and store being read correctly.** Two different receipts from the same store on the same day with the same total would be flagged; the user can save anyway.
-- **Pending choices and retries need a persistent disk.** They are saved to `DATA_DIR`; without a volume there, a redeploy loses them.
-- **Accuracy is unverified at scale.** One of the first real receipts had a mismatch; there is no labelled test set yet.
-- **Dependence on a free tier.** Limits and model names change without notice; one model was retired between the n8n version and this one.
-- **Categories learn only from the sheet.** A correction counts once it is made in the sheet; there is no correction by reply in Telegram yet.
-- **Privacy.** Receipt images are sent to a third-party AI API for processing.
+- **No labelled test set yet.** Accuracy claims come from a handful of real and generated receipts, not a benchmark.
+- **Duplicate detection depends on reading date, total and store correctly.** The user can always save anyway.
+- **Corrections only through the sheet.** There is no "that's wrong" reply in Telegram yet.
+- **Free tiers change without notice.** One model was retired between the n8n version and version 1; rate limits shape behaviour.
+- **Privacy.** Receipt photos go to two AI providers (Google and Groq); traces keep only the image's size, never the image.
+- **Every receipt reads the whole spreadsheet.** Now measured; not yet optimised.
+- **Pending questions and retries need the persistent disk.** Without the volume, a redeploy loses them.
 
 ## What I would do next
 
-1. **A small labelled set of real receipts** to compare models and prompts on accuracy rather than on availability alone.
-2. **Corrections by reply** ("total is 27.61", "remove last receipt") so fixes do not require opening the sheet.
-3. **A monthly summary message**, so the log pays the user back without them opening a spreadsheet.
+1. **A labelled set of real receipts in Langfuse**, to compare models and prompts on accuracy rather than on a few examples.
+2. **Corrections by reply** ("that's Baby", "total is 27.61"), so fixes don't require opening the sheet, and so the Categoriser learns faster.
+3. **A monthly summary message**, so the log pays the user back without opening a spreadsheet.
+4. **A supervisor agent** for use cases where the order of work genuinely varies (for example, non-grocery receipts or questions about spending).
 
 ## What I took from this
 
-- A no-code prototype was the right first step: it validated the habit before any code existed. The rebuild only had to match a product that already had users.
-- "Replicate the workflow" hid most of the real work. The diagram showed six boxes; the migration was in the schema, the retired model and the webhook.
-- When accuracy cannot be guaranteed, designing the failure state (a clear warning, an ID to find the rows) is a product decision, not a technical afterthought.
-- Reviewing through pull requests kept me in the decision seat while an AI assistant wrote the code: each change arrived with its test status and open questions, and nothing shipped unreviewed.
+- **A no-code prototype was the right first step.** It validated the habit before any code existed.
+- **"Replicate the workflow" hid most of the real work.** The diagram showed six boxes; the migration was in the schema, the retired model and the webhook.
+- **Agents are a way to give each failure an owner.** The value wasn't "more AI"; it was that each kind of mistake now has one place to be caught, traced and fixed.
+- **Trace before you change.** Instrumenting first turned "should the Auditor get more re-reads?" from an opinion into a number to watch.
+- **A second model is not automatically a check.** It is another opinion, and a confident wrong one can override a correct first answer. The fix was a product rule (point, don't answer), not a better model.
+- **Decide the failure states.** Undo windows, retry limits and what the user is told when something gives up were product decisions, and the ones users notice most.
+- **Reviewing through pull requests kept me in the decision seat.** Each change arrived with its test status and open questions, every product choice was mine, and nothing shipped unreviewed.
