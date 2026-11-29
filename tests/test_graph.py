@@ -11,6 +11,7 @@ from unittest import mock
 os.environ.setdefault("GEMINI_API_KEY", "test-key")
 os.environ["GEMINI_MODELS"] = "model-a,model-b"
 os.environ["GROQ_API_KEY"] = "test-groq-key"
+os.environ.setdefault("SPREADSHEET_ID", "test-sheet")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import httpx
@@ -19,7 +20,11 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import receipt_parser
 import tracing
-from agents import auditor, graph
+from agents import auditor, bookkeeper, graph
+
+# Never touch the real sheet: the Bookkeeper sees an empty sheet and "saves" by counting rows.
+bookkeeper.read_saved_receipts = lambda: []
+bookkeeper.append_receipt = lambda receipt, receipt_id: len(receipt["items"])
 
 RECEIPT = {"store_name": "Lidl", "total": 2.0, "items": [{"name": "Pain", "total": 2.0}]}
 IMAGE = b"\xff\xd8 fake jpeg bytes"
@@ -217,6 +222,7 @@ class Tracing(unittest.TestCase):
             ("auditor", "receipt"), ("groq:qwen/qwen3.8-27b", "auditor"),
             ("reader", "receipt"), ("gemini:model-a", "reader"),
             ("auditor", "receipt"),
+            ("bookkeeper", "receipt"),
         ])
 
     def test_trace_has_agent_and_model_spans_without_the_image(self):
@@ -231,7 +237,7 @@ class Tracing(unittest.TestCase):
         parent = {s.context.span_id: s.name for s in spans}
         tree = {s.name: parent.get(s.parent.span_id) if s.parent else None for s in spans}
         # receipt -> reader agent -> one generation per model attempt
-        self.assertEqual(tree, {"receipt": None, "reader": "receipt", "auditor": "receipt",
+        self.assertEqual(tree, {"receipt": None, "reader": "receipt", "auditor": "receipt", "bookkeeper": "receipt",
                                 "gemini:model-a": "reader", "gemini:model-b": "reader"})
         # Everything is one trace.
         self.assertEqual(len({s.context.trace_id for s in spans}), 1)

@@ -1,6 +1,6 @@
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import gspread
 from google.oauth2.service_account import Credentials
@@ -86,3 +86,42 @@ def append_receipt(receipt: dict, receipt_id: str) -> int:
     # Append-only: rows go below the last occupied row, anchored at column A.
     ws.append_rows(rows, value_input_option="USER_ENTERED", table_range="A1")
     return len(rows)
+
+
+class UndoExpired(Exception):
+    """The receipt was saved longer ago than the Undo window."""
+
+
+def _logged_at(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def delete_receipt(receipt_id: str, max_age: timedelta = timedelta(hours=24), ws=None) -> dict:
+    """Delete the rows of one receipt, if it was logged within max_age.
+
+    Only rows whose Receipt ID matches exactly are touched. Returns the number of rows deleted
+    and the receipt's store and date (rows 0 means it was already gone).
+    """
+    ws = ws or _get_worksheet()
+    values = ws.get_all_values()
+    # Sheet rows are 1-based and row 1 is the header.
+    rows = [n for n, row in enumerate(values, start=1) if n > 1 and row and row[0] == receipt_id]
+    if not rows:
+        return {"rows": 0, "store": None, "date": None}
+    first = values[rows[0] - 1] + [""] * len(HEADERS)
+    logged = _logged_at(first[10])
+    if logged is None or datetime.now(timezone.utc) - logged > max_age:
+        raise UndoExpired(receipt_id)
+
+    # Delete contiguous blocks from the bottom up, so earlier row numbers stay valid.
+    blocks, start = [], rows[0]
+    for prev, cur in zip(rows, rows[1:] + [None]):
+        if cur != prev + 1:
+            blocks.append((start, prev))
+            start = cur
+    for start, end in reversed(blocks):
+        ws.delete_rows(start, end)
+    return {"rows": len(rows), "store": first[2] or None, "date": first[1] or None}

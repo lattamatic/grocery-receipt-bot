@@ -14,12 +14,13 @@ Our household tracks grocery spending at item level, and nobody wants to type re
 ## What the user sees
 
 1. Send a photo of a receipt to the bot.
-2. The bot replies "Got it! Analysing your receipt..." and, a few seconds later, a summary of the items saved and the receipt total.
-3. If something looks wrong, the bot asks before saving anything:
-   - **Possible duplicate:** a receipt with the same date and total is already in the sheet. Buttons: *Save anyway* / *Don't save*.
+2. The bot replies "Got it! Analysing your receipt..." and, a few seconds later, a summary of the items saved and the receipt total, with an **↩️ Undo** button that removes the receipt's rows for 24 hours.
+3. Everyone else on the allowlist gets a copy of the summary ("📋 Name logged a receipt"), also with Undo, and is told if a receipt is undone.
+4. If something looks wrong, the bot asks before saving anything:
+   - **Possible duplicate:** a receipt with the same date, total and store is already in the sheet. Buttons: *Save anyway* / *Don't save*.
    - **Total doesn't match:** the items don't add up to the printed total. If some lines look like repeats of other lines and removing them makes the total match, the bot lists them and offers *Remove N lines and save*. Otherwise it offers *Save* / *Don't save*.
-4. Tax printed below the items is recognised, so it doesn't trigger a warning.
-5. Any message without a photo gets a nudge to send one.
+5. Tax printed below the items is recognised, so it doesn't trigger a warning.
+6. Any message without a photo gets a nudge to send one.
 
 ---
 
@@ -168,7 +169,8 @@ grocery-receipt-bot/
 │   ├── graph.py         # The fixed graph: reader -> auditor, with one optional re-read
 │   ├── state.py         # ReceiptCase: the record all agents share
 │   ├── reader.py        # Reader agent: photo -> structured receipt (Gemini)
-│   └── auditor.py       # Auditor agent: checks the total, asks Qwen for a hint, sends back once
+│   ├── auditor.py       # Auditor agent: checks the total, asks Qwen for a hint, sends back once
+│   └── bookkeeper.py    # Bookkeeper agent: duplicate check, the only writer to the sheet, Undo
 ├── requirements.txt
 ├── Procfile             # Railway process definition
 ├── .env.example         # Template for environment variables
@@ -178,5 +180,6 @@ grocery-receipt-bot/
     └── PRODUCT.md       # Product case study
 tests/
 ├── test_review.py       # Unit tests for review.py (python -m unittest discover tests)
-└── test_graph.py        # Graph and tracing tests with a fake Gemini
+├── test_graph.py        # Graph and tracing tests with a fake Gemini and Groq
+└── test_bookkeeper.py   # Save decisions, duplicate rule, Undo
 ```

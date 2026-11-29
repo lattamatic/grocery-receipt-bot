@@ -22,3 +22,8 @@ class ReceiptCase(TypedDict, total=False):
     audit: dict  # status ("ok" | "tax_on_top" | "mismatch"), items_sum, diagnosis, repeated
     hint: str | None  # note for the Reader; when set, the graph sends the receipt back for a re-read
     rereads: int
+
+    # Set by the Bookkeeper.
+    decision: str  # "saved" | "ask" | "save_failed"
+    saved_rows: int
+    duplicate: dict | None

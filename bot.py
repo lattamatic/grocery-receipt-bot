@@ -1,4 +1,3 @@
-import asyncio
 import html
 import io
 import logging
@@ -22,9 +21,10 @@ load_dotenv()
 
 from langfuse import propagate_attributes
 
+from agents.bookkeeper import save as bookkeeper_save, undo as bookkeeper_undo
 from agents.graph import run_case
-from review import check_total, find_duplicate, without_lines
-from sheets_writer import DEFAULT_CURRENCY, append_receipt, read_saved_receipts
+from review import check_total, without_lines
+from sheets_writer import DEFAULT_CURRENCY, UndoExpired
 from tracing import langfuse, score
 
 logging.basicConfig(
@@ -158,8 +158,28 @@ def _review_buttons(token: str, duplicate: dict | None, repeated: list[int]) -> 
     return InlineKeyboardMarkup(rows)
 
 
-async def _save(receipt: dict, receipt_id: str) -> int:
-    return await asyncio.to_thread(append_receipt, receipt, receipt_id)
+def _undo_button(receipt_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Undo", callback_data=f"undo:{receipt_id}")]])
+
+
+def _who(update: Update) -> str:
+    user = update.effective_user
+    return html.escape(user.first_name or user.full_name) if user else "Someone"
+
+
+async def _confirm_saved(update: Update, context: ContextTypes.DEFAULT_TYPE, message,
+                         receipt: dict, rows_saved: int, receipt_id: str) -> None:
+    """Show the saved summary with Undo to the sender, and send a copy to everyone else allowed."""
+    text = _summary(receipt, rows_saved)
+    await message.edit_text(text, parse_mode="HTML", reply_markup=_undo_button(receipt_id))
+    for other in ALLOWED_CHAT_IDS - {update.effective_chat.id}:
+        try:
+            await context.bot.send_message(
+                other, f"📋 <b>{_who(update)}</b> logged a receipt.\n\n{text}",
+                parse_mode="HTML", reply_markup=_undo_button(receipt_id),
+            )
+        except Exception:
+            logger.exception("Could not send a copy to chat %s", other)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -216,51 +236,45 @@ async def _process_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, rec
         return "no_items"
     receipt = case["receipt"]
 
-    # The Auditor already checked the total (and may have had the Reader read it again).
+    # The Auditor checked the total (and may have had the Reader read it again); the Bookkeeper
+    # checked for duplicates and saved the receipt unless something needs the user.
     audit = case.get("audit") or {}
     status = audit.get("status", "ok")
     repeated = audit.get("repeated") or []
+    duplicate = case.get("duplicate")
     trace_id = langfuse.get_current_trace_id()
     score(trace_id, "rereads", audit.get("rereads", 0), "NUMERIC", comment=audit.get("diagnosis"))
     if audit.get("rereads"):
         score(trace_id, "reread_fixed", 1 if status != "mismatch" else 0, "BOOLEAN")
 
-    try:
-        duplicate = find_duplicate(receipt, await asyncio.to_thread(read_saved_receipts))
-    except Exception:
-        logger.exception("Could not read the sheet for the duplicate check")
-        duplicate = None
-
-    if duplicate or status == "mismatch":
-        token = secrets.token_hex(4)
-        context.bot_data.setdefault("pending", {})[token] = {
-            "receipt": receipt,
-            "receipt_id": receipt_id,
-            "chat_id": chat_id,
-            "repeated": repeated,
-            "trace_id": trace_id,
-        }
-        logger.info(
-            "Asking before saving %s (duplicate=%s, mismatch=%s, repeated=%s)",
-            receipt_id, bool(duplicate), status == "mismatch", len(repeated),
-        )
-        await msg.edit_text(
-            _review_text(receipt, duplicate, repeated),
-            parse_mode="HTML",
-            reply_markup=_review_buttons(token, duplicate, repeated),
-        )
-        return "asked"
-
-    try:
-        rows_saved = await _save(receipt, receipt_id)
-    except Exception:
-        logger.exception("Sheets write failed")
+    if case.get("decision") == "saved":
+        await _confirm_saved(update, context, msg, receipt, case["saved_rows"], receipt_id)
+        return "saved"
+    if case.get("decision") == "save_failed":
         await msg.edit_text(
             "I read the receipt but couldn't save it to Google Sheets. Nothing was added."
         )
         return "save_failed"
-    await msg.edit_text(_summary(receipt, rows_saved), parse_mode="HTML")
-    return "saved"
+
+    # Decision "ask": a possible duplicate, or a total that still doesn't match.
+    token = secrets.token_hex(4)
+    context.bot_data.setdefault("pending", {})[token] = {
+        "receipt": receipt,
+        "receipt_id": receipt_id,
+        "chat_id": chat_id,
+        "repeated": repeated,
+        "trace_id": trace_id,
+    }
+    logger.info(
+        "Asking before saving %s (duplicate=%s, mismatch=%s, repeated=%s)",
+        receipt_id, bool(duplicate), status == "mismatch", len(repeated),
+    )
+    await msg.edit_text(
+        _review_text(receipt, duplicate, repeated),
+        parse_mode="HTML",
+        reply_markup=_review_buttons(token, duplicate, repeated),
+    )
+    return "asked"
 
 
 async def handle_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -294,14 +308,58 @@ async def handle_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if action == "fix":
         receipt = without_lines(receipt, entry["repeated"])
     try:
-        rows_saved = await _save(receipt, entry["receipt_id"])
+        rows_saved = await bookkeeper_save(receipt, entry["receipt_id"])
     except Exception:
         logger.exception("Sheets write failed")
         await query.edit_message_text(
             "I couldn't save it to Google Sheets. Nothing was added; please send the photo again."
         )
         return
-    await query.edit_message_text(_summary(receipt, rows_saved), parse_mode="HTML")
+    await _confirm_saved(update, context, query.message, receipt, rows_saved, entry["receipt_id"])
+
+
+async def handle_undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    if ALLOWED_CHAT_IDS and chat_id not in ALLOWED_CHAT_IDS:
+        await query.answer("This bot is private.")
+        return
+    receipt_id = (query.data or "").partition(":")[2]
+
+    try:
+        result = await bookkeeper_undo(receipt_id)
+    except UndoExpired:
+        await query.answer(
+            "Undo only works for 24 hours after saving. You can still delete the rows in the sheet.",
+            show_alert=True,
+        )
+        return
+    except Exception:
+        logger.exception("Undo failed for %s", receipt_id)
+        await query.answer("I couldn't reach the sheet. Please try again in a minute.", show_alert=True)
+        return
+    await query.answer()
+
+    original = query.message.text_html if query.message else ""
+    if not result["rows"]:
+        await query.edit_message_text(f"{original}\n\n<i>Already undone: these rows are no longer in the sheet.</i>",
+                                      parse_mode="HTML")
+        return
+
+    logger.info("Receipt %s undone by chat %s (%s rows)", receipt_id, chat_id, result["rows"])
+    score(None, "undone", 1, "BOOLEAN", session_id=receipt_id)
+    await query.edit_message_text(
+        f"{original}\n\n↩️ <b>Undone.</b> Removed {result['rows']} rows from the sheet.", parse_mode="HTML"
+    )
+    what = html.escape(f"{result['store'] or 'a'} receipt" + (f" from {result['date']}" if result["date"] else ""))
+    for other in ALLOWED_CHAT_IDS - {chat_id}:
+        try:
+            await context.bot.send_message(
+                other, f"↩️ <b>{_who(update)}</b> undid the {what}. Its {result['rows']} rows were removed from the sheet.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            logger.exception("Could not tell chat %s about the undo", other)
 
 
 async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -322,6 +380,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
     app.add_handler(MessageHandler(~filters.COMMAND, handle_other))
     app.add_handler(CallbackQueryHandler(handle_review, pattern=r"^(fix|save|drop):"))
+    app.add_handler(CallbackQueryHandler(handle_undo, pattern=r"^undo:"))
     logger.info("Bot started, polling for updates...")
     app.run_polling(allowed_updates=["message", "callback_query"])
 

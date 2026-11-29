@@ -14,15 +14,17 @@ The bot is moving to a fixed graph of agents built with LangGraph, one agent per
 | Reader | Reads the photo into structured data with a vision model | **In the graph** (`agents/reader.py`) |
 | Auditor | Checks the reading; can send it back to the Reader once | **In the graph** (`agents/auditor.py`) |
 | Categoriser | Assigns categories, learning from corrections in the sheet | Still part of the Reader's prompt |
-| Bookkeeper | The only agent that writes to the sheet; handles Undo; checks duplicates | Still `sheets_writer.py` and the duplicate check, called from `bot.py` |
+| Bookkeeper | Checks duplicates, saves when nothing needs the user, handles Undo; the only agent that writes to the sheet | **In the graph** (`agents/bookkeeper.py`) |
 
 ```
-START -> reader -> auditor -> END
+START -> reader -> auditor -> bookkeeper -> END
            ^          |
            +----------+   only when the total doesn't match, at most AUDITOR_MAX_REREADS (1) times
 ```
 
 **How the Auditor works.** The check is code: do the items add up to the printed total, allowing for tax added below them? When they don't, the Auditor sends the photo and the Reader's numbered lines to a second model from a different family (Qwen 3.8 27B on Groq). That model returns a diagnosis and a note saying where to look, such as "check lines 5 and 6, they appear in the loyalty savings section below the total". The note may point at lines but never supply a corrected value: the prompt forbids it, and any amount the Reader never read is removed from the note in code. The Reader then reads the photo again with that note and its previous reading, and is told the note can be wrong and the photo is the only source of truth. If the total still doesn't match, or the Auditor's model is unavailable, the receipt goes to the user as before, with lines that repeat another line proposed for removal.
+
+**How the Bookkeeper works.** It reads the sheet and looks for a duplicate: a saved receipt with the same date, total and store (a store that wasn't read doesn't rule out a match). With no duplicate and a total that matches, it saves straight away and the user gets the summary with an Undo button. Otherwise it decides "ask", and the bot shows the review buttons; a save chosen from those buttons also goes through the Bookkeeper. Undo deletes only rows whose Receipt ID matches exactly, and only within 24 hours of the Logged At time, so it needs no stored state and still works after a restart.
 
 All agents share one record, `ReceiptCase` (`agents/state.py`). Each agent reads it and returns only the fields it changes.
 
@@ -47,6 +49,7 @@ Scores on the trace:
 - `user_choice`: fix, save or drop, added when the user taps a button.
 - `rereads`: how many times the Auditor sent the receipt back, with its diagnosis as the comment.
 - `reread_fixed`: whether the re-read made the total match (only on receipts that were re-read).
+- `undone`: added to the session (session ID = Receipt ID) when someone taps Undo.
 
 These scores, plus latency and tokens, are the measurements behind later decisions such as how many re-reads the Auditor may ask for. Image bytes are masked: a trace records only the image's type and size.
 
@@ -80,7 +83,7 @@ These scores, plus latency and tokens, are the measurements behind later decisio
 1. **Telegram webhook/poll** — `python-telegram-bot` polls the Telegram API for new updates.
 2. **Photo handler** (`bot.py:handle_photo`) — downloads the highest-resolution photo variant from Telegram's CDN as raw bytes.
 3. **Receipt parser** (`receipt_parser.py:parse_receipt`) — base64-encodes the image, sends a multipart prompt to Gemini Flash REST API, strips any markdown code fences from the response, and returns a plain Python dict.
-4. **Review** (`review.py`) — before anything is written, the receipt is checked for (a) a duplicate: a receipt already in the sheet with the same purchase date and total, or the same total and item names when the date is unreadable; and (b) a total mismatch: items that don't add up to the printed total, allowing for tax added below the items. On a mismatch where the items exceed the total, it looks for up to three lines whose names repeat another line's name and whose amounts account exactly for the excess. If either check fires, the bot replies with inline buttons and keeps the parsed receipt in memory until the user chooses; nothing is written until then. Pending choices are lost if the bot restarts, and the user is asked to resend.
+4. **Review** (`review.py`) — before anything is written, the receipt is checked for (a) a duplicate: a receipt already in the sheet with the same purchase date, total and store, or the same total, store and item names when the date is unreadable; and (b) a total mismatch: items that don't add up to the printed total, allowing for tax added below the items. On a mismatch where the items exceed the total, it looks for up to three lines whose names repeat another line's name and whose amounts account exactly for the excess. If either check fires, the bot replies with inline buttons and keeps the parsed receipt in memory until the user chooses; nothing is written until then. Pending choices are lost if the bot restarts, and the user is asked to resend.
 5. **Sheets writer** (`sheets_writer.py:append_receipt`) — creates one spreadsheet row per line item. If the sheet is empty it inserts a header row first. Uses `append_rows` (never `update`) so existing data is never touched.
 6. **Confirmation** — bot edits its "Analysing…" placeholder message with an HTML summary of what was saved.
 
