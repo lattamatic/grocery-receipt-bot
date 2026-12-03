@@ -87,7 +87,7 @@ def _who(update: Update) -> str:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Hi! Send me a photo of a grocery receipt and I'll log every item to your spreadsheet.\n\n"
+        "Hi! Send me a photo or PDF of a grocery receipt and I'll log every item to your spreadsheet.\n\n"
         f"Your chat ID is {update.effective_chat.id}."
     )
 
@@ -225,7 +225,7 @@ async def handle_undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.info("Non-photo message from chat %s", update.effective_chat.id)
     await update.message.reply_text(
-        "Please send a photo of your grocery receipt so I can log it."
+        "Please send a photo or PDF of your grocery receipt so I can log it."
     )
 
 
@@ -270,7 +270,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.ALL, gate), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("category", category))
-    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handle_photo))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE | filters.Document.PDF, handle_photo))
     app.add_handler(MessageHandler(~filters.COMMAND, handle_other))
     app.add_handler(CallbackQueryHandler(handle_review, pattern=r"^(fix|save|drop):"))
     app.add_handler(CallbackQueryHandler(handle_undo, pattern=r"^undo:"))

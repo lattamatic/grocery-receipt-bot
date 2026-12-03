@@ -138,7 +138,9 @@ async def auditor(case: ReceiptCase) -> dict:
     if status != "mismatch":
         return {"audit": audit, "hint": None}
 
-    if rereads < MAX_REREADS and GROQ_API_KEY:
+    # The audit model only sees images, so PDF receipts (read from their exact text) go to the user.
+    is_pdf = case.get("mime_type") == "application/pdf"
+    if rereads < MAX_REREADS and GROQ_API_KEY and not is_pdf:
         finding = await ask_for_hint(case["image"], case.get("mime_type") or "image/jpeg", receipt, items_sum)
         if finding:
             logger.info("Auditor sends %s back to the Reader: %s", case.get("receipt_id"), finding.get("diagnosis"))

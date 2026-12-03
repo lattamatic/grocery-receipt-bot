@@ -30,6 +30,8 @@ START -> reader -> auditor -> categoriser -> bookkeeper -> END
 
 **How the Categoriser works.** It reads the allowed categories (the **Categories** tab, or the default four until the owner adds one with `/category <name>`) and every saved item with its current category. For each line it looks for the most recent saved item with the same or a truncated name, so a category corrected by hand in the sheet is what it finds. It sends the lines, with those past categories marked "before:", to Gemini as a short text-only request, and is told to follow them unless the line is clearly a different product. Answers outside the allowed list keep the Reader's first guess; if the sheet or the model is unavailable, the Reader's categories are kept.
 
+**PDF receipts.** A retailer's e-receipt PDF is read text first: `receipt_parser.extract_pdf_text` takes the text layer of the first 3 pages (`PDF_MAX_PAGES`), removes runs of 12+ digits such as loyalty-card numbers, and sends that text to Gemini with a note that its lines may be out of order. A PDF with almost no text (a scan) is cut to its first 3 pages and sent as a file instead. The Auditor's audit model only takes images, so on a PDF a mismatch goes straight to the user. Each Reader generation records its `source` (image, `pdf text` or `pdf file`) in Langfuse.
+
 All agents share one record, `ReceiptCase` (`agents/state.py`). Each agent reads it and returns only the fields it changes.
 
 ### Tracing

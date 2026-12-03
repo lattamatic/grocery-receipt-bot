@@ -1,10 +1,13 @@
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
+import re
 
 import httpx
+from pypdf import PdfReader, PdfWriter
 
 import tracing
 
@@ -75,17 +78,47 @@ def _prompt(hint: str | None = None, previous: dict | None = None) -> str:
     return _PROMPT + _REREAD.format(hint=hint, previous=json.dumps(previous, ensure_ascii=False))
 
 
-def _build_payload(image_bytes: bytes, mime_type: str, prompt: str = _PROMPT) -> dict:
-    b64 = base64.b64encode(image_bytes).decode()
+PDF = "application/pdf"
+# Only the first pages of a PDF are read; later pages are usually ads, codes or loyalty statements.
+PDF_MAX_PAGES = 3
+# Below this much text, a PDF is treated as a scan and sent to the model as a file instead.
+_MIN_PDF_TEXT = 30
+
+_PDF_TEXT = """
+
+This receipt is a PDF. Here is the text extracted from it, instead of a photo. The text is exact,
+but its lines can be out of order: the total may appear before the items, and a weight line such
+as "0.834kg x 1.99€/kg" belongs to an item listed elsewhere. Long numbers such as loyalty-card
+numbers have been removed.
+
+--- receipt text ---
+{text}
+--- end of receipt text ---"""
+
+
+def extract_pdf_text(data: bytes, max_pages: int = PDF_MAX_PAGES) -> str:
+    """Text of the first pages, with long digit runs (card and account numbers) removed."""
+    reader = PdfReader(io.BytesIO(data))
+    pages = [page.extract_text() or "" for page in reader.pages[:max_pages]]
+    return re.sub(r"\d{12,}", "[number removed]", "\n".join(pages)).strip()
+
+
+def first_pages(data: bytes, max_pages: int = PDF_MAX_PAGES) -> bytes:
+    """The PDF cut to its first pages, for a scanned PDF sent to the model as a file."""
+    reader, writer = PdfReader(io.BytesIO(data)), PdfWriter()
+    for page in reader.pages[:max_pages]:
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def _build_payload(image_bytes: bytes | None, mime_type: str, prompt: str = _PROMPT) -> dict:
+    parts = [{"text": prompt}]
+    if image_bytes is not None:  # None for a PDF read from its text
+        parts.append({"inline_data": {"mime_type": mime_type, "data": base64.b64encode(image_bytes).decode()}})
     return {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": mime_type, "data": b64}},
-                ]
-            }
-        ],
+        "contents": [{"parts": parts}],
         "generationConfig": {
             "temperature": 0.1,
             "maxOutputTokens": 8192,
@@ -124,7 +157,17 @@ async def parse_receipt(
     With a hint, this is a re-read: the reviewer's note and the previous reading are added to the prompt.
     """
     prompt = _prompt(hint, previous)
-    payload = _build_payload(image_bytes, mime_type, prompt)
+    source = mime_type
+    file_bytes: bytes | None = image_bytes
+    if mime_type == PDF:
+        # Text first: a retailer's PDF holds the exact text, so nothing has to be read from pixels.
+        text = extract_pdf_text(image_bytes)
+        if len(text) >= _MIN_PDF_TEXT:
+            prompt += _PDF_TEXT.format(text=text)
+            file_bytes, source = None, "pdf text"
+        else:  # a scanned PDF: send its first pages as a file
+            file_bytes, source = first_pages(image_bytes), "pdf file"
+    payload = _build_payload(file_bytes, mime_type, prompt)
     last_error: Exception | None = None
 
     # Key goes in a header so it never appears in logged request URLs.
@@ -137,7 +180,7 @@ async def parse_receipt(
                     as_type="generation",
                     model=model,
                     input={"prompt": prompt, "image": f"<{mime_type}, {len(image_bytes)} bytes>"},
-                    metadata={"round": round_number + 1, "reread": bool(hint)},
+                    metadata={"round": round_number + 1, "reread": bool(hint), "source": source},
                 ) as generation:
                     try:
                         response = await client.post(
