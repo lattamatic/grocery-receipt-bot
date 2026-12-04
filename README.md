@@ -13,7 +13,7 @@ Our household tracks grocery spending at item level, and nobody wants to type re
 
 ## What the user sees
 
-1. Send a photo of a receipt to the bot.
+1. Send a photo of a receipt to the bot, or the PDF e-receipt some retailers provide (read from its exact text; first 3 pages; card numbers removed before anything is sent).
 2. The bot replies to the photo and updates that message as each agent works ("📖 Reading…", "🔎 Read 8 lines. Checking the total…", "🔁 Something didn't add up: … Reading the receipt again…", "💾 Total checks out. Looking for duplicates and saving…"), then shows a summary of the items saved and the receipt total, with an **↩️ Undo** button that removes the receipt's rows for 24 hours.
 3. Everyone else on the allowlist gets a copy of the summary ("📋 Name logged a receipt"), also with Undo, and is told if a receipt is undone.
 4. If something looks wrong, the bot asks before saving anything:
@@ -186,5 +186,6 @@ tests/
 ├── test_graph.py        # Graph and tracing tests with a fake Gemini and Groq
 ├── test_bookkeeper.py   # Save decisions, duplicate rule, Undo
 ├── test_concierge.py    # Live steps, asking, copies, retries
-└── test_categoriser.py  # History matching, applying the model's answer, fallbacks
+├── test_categoriser.py  # History matching, applying the model's answer, fallbacks
+└── test_pdf.py          # PDF text extraction, page limit, scanned fallback, no audit model
 ```
