@@ -47,6 +47,15 @@ photo ──▶ │  reader ──▶ auditor ──▶ categoriser ──▶ bo
 
 The agents run in a fixed [LangGraph](https://github.com/langchain-ai/langgraph) graph and share one record per receipt. Every receipt is one [Langfuse](https://langfuse.com) trace: a step per agent, model call and spreadsheet call, with scores such as `needed_user`, `rereads`, `reread_fixed`, `categories_changed` and `undone`. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+### The Reader as a public agent (A2A)
+
+The Reader also runs on its own as an [A2A](https://a2a-protocol.org) agent, so other agents can use it. It is the same code the bot uses; it only reads, and nothing is saved.
+
+- Agent card: `https://<public domain>/.well-known/agent-card.json`
+- Call: JSON-RPC `SendMessage` to `https://<public domain>/` with one file part (the photo or PDF as raw bytes plus its media type). The answer is a data part: `{receipt, model}`. Old A2A 0.3 clients (`message/send`) work too.
+- Open, but limited: 5 requests a minute per caller and 100 a day in total (`A2A_PER_CALLER_PER_MINUTE`, `A2A_DAILY_CAP`). Files up to 10 MB; links are not fetched.
+- Every call is a Langfuse trace named `a2a receipt` with the tag `a2a`.
+
 ---
 
 ## Columns written to the spreadsheet
@@ -154,6 +163,7 @@ python bot.py
 3. Add all environment variables in Railway's Variables tab
 4. Set the start command to `python bot.py` or Railway will use the `Procfile` automatically
 5. Add a volume mounted at `/data` and set `DATA_DIR=/data`, so pending questions and queued retries survive redeploys
+6. For the public Reader: add a second service from the same repo with the start command `python a2a_reader.py`, generate a public domain for it, and set `A2A_PUBLIC_URL=https://<that domain>`. It needs only `GEMINI_API_KEY` (plus the Langfuse keys for tracing)
 
 ---
 
@@ -166,6 +176,7 @@ grocery-receipt-bot/
 ├── sheets_writer.py     # Google Sheets: append, read, Undo, categories
 ├── review.py            # Duplicate and total checks run before saving
 ├── tracing.py           # Langfuse setup, agent and sheet steps, scores
+├── a2a_reader.py        # The Reader alone as a public A2A agent, with request limits
 ├── agents/
 │   ├── graph.py         # The fixed graph: reader -> auditor (-> re-read) -> categoriser -> bookkeeper
 │   ├── state.py         # ReceiptCase: the record all agents share
@@ -187,5 +198,6 @@ tests/
 ├── test_bookkeeper.py   # Save decisions, duplicate rule, Undo
 ├── test_concierge.py    # Live steps, asking, copies, retries
 ├── test_categoriser.py  # History matching, applying the model's answer, fallbacks
-└── test_pdf.py          # PDF text extraction, page limit, scanned fallback, no audit model
+├── test_pdf.py          # PDF text extraction, page limit, scanned fallback, no audit model
+└── test_a2a_reader.py   # A2A card, both wire versions, refusals, request limits
 ```

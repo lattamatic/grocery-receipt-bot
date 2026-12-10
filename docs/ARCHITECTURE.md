@@ -134,7 +134,16 @@ The JSON is parsed with a defensive `_extract_json` helper that strips accidenta
 
 ## Deployment
 
-Runs as a single `worker` process on Railway (see `Procfile`). No web server is needed — Telegram polling is outbound HTTP, not inbound.
+The bot runs as a single `worker` process on Railway (see `Procfile`). No web server is needed — Telegram polling is outbound HTTP, not inbound.
+
+The public Reader (`a2a_reader.py`) is a second Railway service built from the same repo, started with `python a2a_reader.py`. It is a small Starlette web app on the official `a2a-sdk`:
+
+- `GET /.well-known/agent-card.json` describes the agent and its one skill, `read_receipt`. `/.well-known/agent.json` redirects there for older clients.
+- `POST /` takes JSON-RPC. A2A 1.0 calls (`SendMessage`) must send the header `A2A-Version: 1.0`; calls without it are treated as 0.3 (`message/send`), which also works.
+- It answers each call with one message right away (no long-running task), because a reading takes seconds. Callers should allow at least 30 seconds.
+- Before a call reaches the agent, a guard refuses requests without a size, over about 10 MB, over 5 a minute from one caller, or over 100 a day in total (HTTP 411, 413, 429). The caller is the last address in `X-Forwarded-For`, the one Railway's proxy adds. The counts live in memory, so a restart resets them.
+- Only raw file parts are read. Links are refused rather than fetched, so the server can't be used to reach other addresses.
+- It never touches the sheet and needs no Google or Telegram secrets.
 
 All secrets are injected as Railway environment variables. Nothing sensitive is in the codebase.
 
