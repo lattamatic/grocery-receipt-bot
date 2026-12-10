@@ -6,3 +6,5 @@ python-dotenv==1.0.1
 langgraph==1.2.24
 langfuse==5.2.0
 pypdf==7.2.0
+a2a-sdk[http-server]==1.4.1
+uvicorn==0.56.0
