@@ -184,10 +184,18 @@ class Limits:
 
 
 def caller_of(request) -> str:
-    """The caller's address. Railway's proxy appends the real one last to X-Forwarded-For."""
+    """The caller's address, as Railway's edge reports it.
+
+    The edge overwrites X-Real-IP with the address it received the call from, so callers
+    can't fake it. The entries of X-Forwarded-For are less dependable: in a live test the
+    last one changed between calls from the same caller.
+    """
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip:
+        return real_ip.strip()
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
-        return forwarded.split(",")[-1].strip()
+        return forwarded.split(",")[0].strip()
     return request.client.host if request.client else "unknown"
 
 

@@ -130,12 +130,16 @@ class ReaderEndpointTest(unittest.TestCase):
         again = self.call("POST", "/", json=send([file_part()], 5), headers={"x-forwarded-for": "4.4.4.4"})
         self.assertEqual(again.status_code, 200)
 
-    def test_the_last_forwarded_address_is_the_caller(self):
-        # A caller can put anything first in X-Forwarded-For; the proxy adds the real address last.
+    def test_the_edge_reported_address_is_the_caller(self):
+        # Same X-Real-IP, different X-Forwarded-For: still one caller.
         for i in range(2):
-            self.call("POST", "/", json=send([file_part()], i), headers={"x-forwarded-for": f"9.9.9.{i}, 5.5.5.5"})
-        third = self.call("POST", "/", json=send([file_part()], 3), headers={"x-forwarded-for": "9.9.9.3, 5.5.5.5"})
+            self.call("POST", "/", json=send([file_part()], i),
+                      headers={"x-real-ip": "5.5.5.5", "x-forwarded-for": f"5.5.5.5, 10.0.0.{i}"})
+        third = self.call("POST", "/", json=send([file_part()], 3),
+                          headers={"x-real-ip": "5.5.5.5", "x-forwarded-for": "5.5.5.5, 10.0.0.9"})
         self.assertEqual(third.status_code, 429)
+        other = self.call("POST", "/", json=send([file_part()], 4), headers={"x-real-ip": "6.6.6.6"})
+        self.assertEqual(other.status_code, 200)
 
     def test_card_reads_are_not_counted(self):
         for _ in range(5):
