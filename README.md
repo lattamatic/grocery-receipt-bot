@@ -39,7 +39,7 @@ photo ──▶ │  reader ──▶ auditor ──▶ categoriser ──▶ bo
 
 | Agent | Job | Built with |
 |---|---|---|
-| **Concierge** | Live progress, questions, confirmations to both users, 24-hour retries | Code around the graph |
+| **Concierge** | Live progress, questions, confirmations to both users, 24-hour retries. Remembers how the household answers each kind of question and marks the usual answer | Code around the graph + Postgres |
 | **Reader** | Photo → store, date, items, prices, total | Gemini vision (free tier) |
 | **Auditor** | Checks the total; if it's off, a second model family points the Reader at the lines to re-check, once | Code + Qwen 3.8 27B on Groq (free tier) |
 | **Categoriser** | One category per item, using each item's past category in the sheet as a strong hint | Gemini (text) |
@@ -140,6 +140,8 @@ python bot.py
 | `GROQ_API_KEY` | Optional. Lets the Auditor ask Qwen on Groq why a receipt doesn't add up, and send it back for a re-read |
 | `AUDITOR_MODEL` | Optional. Groq vision model for the Auditor (default `qwen/qwen3.8-27b`) |
 | `AUDITOR_MAX_REREADS` | Optional. Re-reads the Auditor may ask for before the user decides (default `1`) |
+| `DATABASE_URL` | Optional. Postgres for the Concierge's memory of answers. Without it, questions come with no suggestion. On Railway: `${{Postgres.DATABASE_URL}}` |
+| `MEMORY_STREAK` | Optional. How many identical answers in a row before the Concierge marks one as usual (default `3`) |
 | `DATA_DIR` | Optional. Where pending choices and queued retries are saved so they survive restarts (default `data`; on Railway, a volume at `/data`) |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | Optional. Turn on Langfuse tracing; one trace per receipt |
 | `LANGFUSE_BASE_URL` | Optional. Langfuse region (default `https://cloud.langfuse.com`) |
@@ -163,7 +165,8 @@ python bot.py
 3. Add all environment variables in Railway's Variables tab
 4. Set the start command to `python bot.py` or Railway will use the `Procfile` automatically
 5. Add a volume mounted at `/data` and set `DATA_DIR=/data`, so pending questions and queued retries survive redeploys
-6. For the public Reader: add a second service from the same repo with the start command `python a2a_reader.py`, generate a public domain for it, and set `A2A_PUBLIC_URL=https://<that domain>`. It needs only `GEMINI_API_KEY` (plus the Langfuse keys for tracing)
+6. For the Concierge's memory: add a Postgres database to the project and set the bot's `DATABASE_URL=${{Postgres.DATABASE_URL}}`. The bot creates its table on startup; don't give this variable to the public Reader
+7. For the public Reader: add a second service from the same repo with the start command `python a2a_reader.py`, generate a public domain for it, and set `A2A_PUBLIC_URL=https://<that domain>`. It needs only `GEMINI_API_KEY` (plus the Langfuse keys for tracing)
 
 ---
 
@@ -184,7 +187,8 @@ grocery-receipt-bot/
 │   ├── auditor.py       # Auditor agent: checks the total, asks Qwen for a hint, sends back once
 │   ├── bookkeeper.py    # Bookkeeper agent: duplicate check, the only writer to the sheet, Undo
 │   ├── categoriser.py   # Categoriser agent: categories from the sheet's history as a strong hint
-│   └── concierge.py     # Concierge agent: live steps, questions, confirmations, retries
+│   ├── concierge.py     # Concierge agent: live steps, questions, confirmations, retries
+│   └── memory.py        # The Concierge's memory: every answer in Postgres, the 3-in-a-row suggestion
 ├── requirements.txt
 ├── Procfile             # Railway process definition
 ├── .env.example         # Template for environment variables
@@ -199,5 +203,6 @@ tests/
 ├── test_concierge.py    # Live steps, asking, copies, retries
 ├── test_categoriser.py  # History matching, applying the model's answer, fallbacks
 ├── test_pdf.py          # PDF text extraction, page limit, scanned fallback, no audit model
-└── test_a2a_reader.py   # A2A card, both wire versions, refusals, request limits
+├── test_a2a_reader.py   # A2A card, both wire versions, refusals, request limits
+└── test_memory.py       # Question kinds, suggestions, saving answers, failing safe
 ```

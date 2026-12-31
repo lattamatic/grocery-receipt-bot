@@ -21,8 +21,9 @@ from telegram.ext import (
 # Must run before the imports below, which read settings from the environment.
 load_dotenv()
 
+from agents import memory
 from agents.bookkeeper import save as bookkeeper_save, undo as bookkeeper_undo
-from agents.concierge import ALLOWED_CHAT_IDS, confirm_saved, process_receipt, retry_loop
+from agents.concierge import ALLOWED_CHAT_IDS, confirm_saved, process_receipt, remember_answer, retry_loop
 from review import without_lines
 from sheets_writer import UndoExpired, add_category, read_categories
 from tracing import langfuse, score
@@ -155,8 +156,7 @@ async def handle_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     pending.pop(token)
     await query.answer()
-    # The user's answer is scored on the receipt's original trace.
-    score(entry.get("trace_id"), "user_choice", action, "CATEGORICAL")
+    await remember_answer(entry, action, chat_id)
 
     if action == "drop":
         logger.info("Receipt %s not saved at the user's request", entry["receipt_id"])
@@ -238,6 +238,7 @@ async def _post_init(app: Application) -> None:
     # before the application is running, and wouldn't stop the loop on shutdown.
     global _retry_task
     _retry_task = asyncio.create_task(retry_loop(app.bot, app.bot_data))
+    await memory.check()
     queued = len(app.bot_data.get("retries", {}))
     if queued:
         logger.info("%s receipts waiting for a retry", queued)

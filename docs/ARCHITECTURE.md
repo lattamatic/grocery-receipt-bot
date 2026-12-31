@@ -34,6 +34,17 @@ START -> reader -> auditor -> categoriser -> bookkeeper -> END
 
 All agents share one record, `ReceiptCase` (`agents/state.py`). Each agent reads it and returns only the fields it changes.
 
+### The Concierge's memory
+
+The Concierge remembers how the household answers its "please check" questions, so it can point out the usual answer. It still asks every time; it never answers for anyone.
+
+- **What is saved:** every answer, as its own row in Postgres (`concierge_answers`): the kind of question, the answer, the answer that was suggested (if any), who answered, the Receipt ID and the trace ID. Saving events rather than a running count means the rule can change later (5 in a row, per person) and be checked against the history.
+- **Kinds of question:** the combination of what triggered it: `duplicate`, `mismatch`, `mismatch+repeated`, `duplicate+mismatch`, and so on. One kind always shows the same buttons, so an answer means the same thing each time.
+- **The rule:** if the last 3 answers to this kind of question (from anyone in the household) are the same, that answer's button gets a ⭐ and the question says so. Any different answer breaks the streak. `MEMORY_STREAK` changes the 3.
+- **Measuring it:** each answer to a marked question gets a `suggestion_followed` score on the receipt's trace, next to `user_choice`. Reading the recent answers is a `db:read recent answers` step in the trace.
+- **Failing safe:** without `DATABASE_URL`, or when the database can't be reached, there's no suggestion and the question is asked as before. A failed save is logged and otherwise ignored. At startup the bot logs `Concierge memory ready: N answers saved`, or why it isn't.
+- **Why Postgres:** it's in the same Railway project, reachable only over the private network, and supports `pgvector` if a later memory (store notes for the Reader, similar past cases for the Auditor) needs similarity search. The public A2A Reader has no access to it.
+
 ### Tracing
 
 With `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` set, each receipt becomes one Langfuse trace:

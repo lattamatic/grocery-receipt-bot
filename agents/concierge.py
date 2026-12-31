@@ -25,6 +25,7 @@ from review import check_total
 from sheets_writer import DEFAULT_CURRENCY
 from tracing import langfuse, score
 
+from . import memory
 from .graph import stream_case
 
 logger = logging.getLogger(__name__)
@@ -74,7 +75,10 @@ def _summary(receipt: dict, rows_saved: int) -> str:
     return "\n".join(lines)
 
 
-def _review_text(receipt: dict, duplicate: dict | None, repeated: list[int]) -> str:
+ANSWER_LABELS = {"fix": "Remove the lines and save", "save": "Save", "drop": "Don't save"}
+
+
+def _review_text(receipt: dict, duplicate: dict | None, repeated: list[int], suggested: str | None = None) -> str:
     currency = _currency(receipt)
     store = html.escape(receipt.get("store_name") or "this store")
     parts = ["🔎 <b>Please check before I save this receipt</b>\n"]
@@ -102,18 +106,25 @@ def _review_text(receipt: dict, duplicate: dict | None, repeated: list[int]) -> 
                 )
         else:
             parts.append("A line may be missing or misread; you can fix it in the sheet after saving.")
+    if suggested:
+        parts.append(f"\n⭐ The last {memory.STREAK} times this came up, the answer was "
+                     f"“{ANSWER_LABELS[suggested]}”.")
     return "\n".join(parts)
 
 
-def _review_buttons(token: str, duplicate: dict | None, repeated: list[int]) -> InlineKeyboardMarkup:
-    rows = []
+def _review_buttons(token: str, duplicate: dict | None, repeated: list[int],
+                    suggested: str | None = None) -> InlineKeyboardMarkup:
+    options = []
     if repeated:
-        rows.append([InlineKeyboardButton(f"Remove {len(repeated)} lines and save", callback_data=f"fix:{token}")])
-        rows.append([InlineKeyboardButton("Save as read", callback_data=f"save:{token}")])
+        options.append(("fix", f"Remove {len(repeated)} lines and save"))
+        options.append(("save", "Save as read"))
     else:
-        rows.append([InlineKeyboardButton("Save anyway" if duplicate else "Save", callback_data=f"save:{token}")])
-    rows.append([InlineKeyboardButton("Don't save", callback_data=f"drop:{token}")])
-    return InlineKeyboardMarkup(rows)
+        options.append(("save", "Save anyway" if duplicate else "Save"))
+    options.append(("drop", "Don't save"))
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(("⭐ " if action == suggested else "") + label, callback_data=f"{action}:{token}")]
+        for action, label in options
+    ])
 
 
 def undo_button(receipt_id: str) -> InlineKeyboardMarkup:
@@ -243,6 +254,8 @@ async def _run(bot: Bot, bot_data: dict, job: dict) -> str:
 
     # Decision "ask": a possible duplicate, or a total that still doesn't match. Pending choices
     # are kept in bot_data, which is saved to disk, so they survive a restart.
+    question = memory.question_kind(bool(duplicate), status_value == "mismatch", bool(repeated))
+    suggested = await memory.suggestion(question)
     token = secrets.token_hex(4)
     bot_data.setdefault("pending", {})[token] = {
         "receipt": receipt,
@@ -251,12 +264,25 @@ async def _run(bot: Bot, bot_data: dict, job: dict) -> str:
         "sender": job["sender"],
         "repeated": repeated,
         "trace_id": trace_id,
+        "question": question,
+        "suggested": suggested,
     }
-    logger.info("Asking before saving %s (duplicate=%s, mismatch=%s, repeated=%s)",
-                receipt_id, bool(duplicate), status_value == "mismatch", len(repeated))
-    await _edit(status, _review_text(receipt, duplicate, repeated), parse_mode="HTML",
-                reply_markup=_review_buttons(token, duplicate, repeated))
+    logger.info("Asking before saving %s (%s, suggested=%s)", receipt_id, question, suggested)
+    await _edit(status, _review_text(receipt, duplicate, repeated, suggested), parse_mode="HTML",
+                reply_markup=_review_buttons(token, duplicate, repeated, suggested))
     return "asked"
+
+
+async def remember_answer(entry: dict, action: str, chat_id: int) -> None:
+    """Record the user's answer: scored on the receipt's trace and saved to the memory."""
+    trace_id = entry.get("trace_id")
+    score(trace_id, "user_choice", action, "CATEGORICAL")
+    if entry.get("suggested"):
+        score(trace_id, "suggestion_followed", 1 if action == entry["suggested"] else 0, "BOOLEAN",
+              comment=f"suggested {entry['suggested']}, picked {action}")
+    if entry.get("question"):  # questions asked before the memory existed have no kind
+        await memory.remember(entry["question"], action, entry.get("suggested"), chat_id,
+                              entry["receipt_id"], trace_id)
 
 
 async def _unavailable(bot: Bot, bot_data: dict, job: dict, status: Message | None, reply_to) -> str:
